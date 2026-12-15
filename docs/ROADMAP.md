@@ -26,8 +26,9 @@ comparison with ADMRufu2.0 is in [VPSPANEL-GAP-ANALYSIS.md](VPSPANEL-GAP-ANALYSI
 
 ## API and bots
 - Local API for account management.
-- Telegram bot.
 - WhatsApp bot.
+- Telegram bot: V2Ray/Xray users and notifications (SSH accounts, traffic,
+  keys and server status are implemented).
 
 ## Not planned
 - Python 2 proxy variants (Python 2 is end-of-life; the Python 3 proxy covers

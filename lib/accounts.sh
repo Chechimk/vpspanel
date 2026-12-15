@@ -105,6 +105,9 @@ acct_kill_sessions() {
     return 0
 }
 
+# _hook FN ARGS... - call an optional module function (traffic, keys) if loaded.
+_hook() { if declare -F "$1" > /dev/null; then "$@"; fi; return 0; }
+
 # Fails with a message unless USER is an existing panel account.
 _need_account() {
     acct_is_panel "$1" || { err "Account '$1' is not managed by the panel."; return 1; }
@@ -119,6 +122,7 @@ acct_create() {
     valid_password "$pass"   || { err "Invalid password. Use 4-64 characters with no spaces or ':'."; return 1; }
     valid_int "$limit" 0 999 || { err "Login limit must be 0-999 (0 = unlimited)."; return 1; }
     if acct_os_exists "$user"; then err "User '$user' already exists on this system."; return 1; fi
+    _hook key_forget "$user"     # a key left by an earlier account of this name
 
     useradd -M -N -g "$VPSP_GROUP" -s "$VPSP_SHELL" -c "vpspanel" \
             -e "$(chage_date "$exp")" "$user" || { err "useradd failed."; return 1; }
@@ -134,6 +138,7 @@ acct_create() {
 acct_delete() {
     _need_account "$1" || return 1
     acct_kill_sessions "$1"
+    _hook key_forget "$1"
     userdel -f "$1" 2>/dev/null || { err "userdel failed for '$1'."; return 1; }
     db_del "$1"
     if declare -F tc_forget > /dev/null; then tc_forget ssh "$1"; fi
@@ -153,6 +158,7 @@ acct_renew() {
     chage -E "$(chage_date "$new")" "$user" || return 1
     db_put "$user" "$new" "$(db_field "$user" 3)" "$(db_field "$user" 4)" normal
     if declare -F tc_on_renew > /dev/null; then tc_on_renew ssh "$user"; fi
+    _hook key_sync "$user"
     log_event "renew $user +${days}d expires=$(fmt_date "$new")"
 }
 
@@ -173,6 +179,7 @@ acct_set_limit() {
 acct_lock() {
     _need_account "$1" || return 1
     usermod -L "$1" || return 1
+    _hook key_sync "$1"
     acct_kill_sessions "$1"
     log_event "lock $1"
 }
@@ -185,6 +192,7 @@ acct_unlock() {
         return 1
     fi
     usermod -U "$1" || return 1
+    _hook key_sync "$1"
     log_event "unlock $1"
 }
 
@@ -193,7 +201,7 @@ acct_purge_expired() {
     local u
     for u in $(db_users); do
         if acct_is_expired "$u"; then
-            if acct_os_exists "$u"; then acct_kill_sessions "$u"; userdel -f "$u" 2>/dev/null; fi
+            if acct_os_exists "$u"; then acct_kill_sessions "$u"; _hook key_forget "$u"; userdel -f "$u" 2>/dev/null; fi
             db_del "$u"
             log_event "purge-expired $u"
             echo "$u"
@@ -228,12 +236,12 @@ acct_enforce() {
         if (( now >= exp )); then
             # Temporary users are removed as soon as their minutes run out.
             if [[ $(db_field "$u" 5) == trial ]]; then
-                acct_kill_sessions "$u"; userdel -f "$u" 2>/dev/null; db_del "$u"
+                acct_kill_sessions "$u"; _hook key_forget "$u"; userdel -f "$u" 2>/dev/null; db_del "$u"
                 log_event "expired temporary user $u deleted"
                 continue
             fi
             if (( AUTO_DELETE_DAYS > 0 && now >= exp + AUTO_DELETE_DAYS * 86400 )); then
-                acct_kill_sessions "$u"; userdel -f "$u" 2>/dev/null; db_del "$u"
+                acct_kill_sessions "$u"; _hook key_forget "$u"; userdel -f "$u" 2>/dev/null; db_del "$u"
                 log_event "auto-delete $u (expired ${AUTO_DELETE_DAYS}+ days)"
                 continue
             fi
@@ -241,6 +249,7 @@ acct_enforce() {
             # Expire at the OS level (shadow field 8 = 0) once, then keep sessions closed.
             if [[ $(getent shadow "$u" | cut -d: -f8) != 0 ]]; then
                 chage -E 0 "$u"
+                _hook key_sync "$u"
                 log_event "expired $u"
             fi
             acct_kill_sessions "$u"
@@ -257,6 +266,7 @@ acct_enforce() {
             | xargs -r kill -KILL 2>/dev/null || true
         log_event "limit $u: closed $excess session(s) over limit $limit"
     done
+    _hook key_sync_all
     [[ $AUTO_BACKUP == 1 ]] && acct_auto_backup
     return 0
 }
@@ -297,7 +307,7 @@ acct_import_admrufu() {
 acct_delete_all() {
     local u
     for u in $(db_users); do
-        if acct_os_exists "$u"; then acct_kill_sessions "$u"; userdel -f "$u" 2>/dev/null; fi
+        if acct_os_exists "$u"; then acct_kill_sessions "$u"; _hook key_forget "$u"; userdel -f "$u" 2>/dev/null; fi
         db_del "$u"
         log_event "delete-all $u"
         echo "$u"
@@ -327,8 +337,13 @@ acct_backup() {
     else
         : > "$tmp/traffic"
     fi
+    # SSH public keys ("name key-line"); older versions ignore this file.
+    : > "$tmp/keys"
+    if declare -F key_has > /dev/null; then
+        for u in $(db_users); do key_has "$u" && printf '%s %s\n' "$u" "$(head -n 1 "$KEY_DIR/$u.pub")" >> "$tmp/keys"; done
+    fi
     printf 'vpspanel-backup 1\n' > "$tmp/VERSION"
-    (umask 077; tar -czf "$out" -C "$tmp" VERSION accounts.db shadow traffic) || { rm -rf "$tmp"; return 1; }
+    (umask 077; tar -czf "$out" -C "$tmp" VERSION accounts.db shadow traffic keys) || { rm -rf "$tmp"; return 1; }
     rm -rf "$tmp"
     log_event "backup -> $out"
 }
@@ -339,6 +354,7 @@ acct_restore() {
     [[ -f $in ]] || { err "Backup file not found: $in"; return 1; }
     tmp=$(mktemp -d) || return 1
     tar -xzf "$in" -C "$tmp" traffic 2>/dev/null || : > "$tmp/traffic"
+    tar -xzf "$in" -C "$tmp" keys 2>/dev/null || : > "$tmp/keys"
     if ! tar -xzf "$in" -C "$tmp" VERSION accounts.db shadow 2>/dev/null \
        || ! grep -qx 'vpspanel-backup 1' "$tmp/VERSION"; then
         rm -rf "$tmp"; err "Not a valid vpspanel backup."; return 1
@@ -360,6 +376,8 @@ acct_restore() {
         fi
         db_put "$user" "$exp" "$limit" "$created" "${kind:-normal}"
         if declare -F tc_restore_limits > /dev/null; then tc_restore_limits "$user" "$tmp/traffic"; fi
+        line=$(awk -v u="$user" '$1 == u { sub(/^[^ ]+ /, ""); print; exit }' "$tmp/keys")
+        if [[ -n $line ]] && declare -F key_set > /dev/null; then key_set "$user" "$line" > /dev/null || warn "The SSH key of '$user' was not restored."; fi
         restored=$((restored+1))
     done < "$tmp/accounts.db"
     rm -rf "$tmp"

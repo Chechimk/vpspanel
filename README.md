@@ -6,7 +6,7 @@ ADMRufu2.0 panel as observed in a running installation
 ([docs/ADMRUFU-FULL-STRUCTURE.md](docs/ADMRUFU-FULL-STRUCTURE.md)), but every
 line of code is original. It is English-only and needs no activation key.
 
-> **Status: v0.4.0.** Everything listed under
+> **Status: v0.5.0.** Everything listed under
 > "Implemented" was tested in disposable Ubuntu 22.04 and 24.04 containers,
 > with real client traffic wherever a client could be run (see "Testing").
 > Items marked *Coming Soon* in the menu are not implemented yet; selecting
@@ -84,7 +84,7 @@ each block can be switched off in Script settings), then:
 [n]> PROTOCOL CONFIGURATION
 [n]> EXTRA TOOLS
 -----
-[n]> API AND BOTS                       Coming Soon
+[n]> API AND BOTS                       Telegram bot (API, WhatsApp: Coming Soon)
 -----
 [n]> SCRIPT SETTINGS
 -----
@@ -98,9 +98,9 @@ panel from anywhere.
 
 | Screen | Options |
 |---|---|
-| SSH accounts | New user, temporary user (minutes; shown when enabled), remove, renew (today + days), edit (password + connections), lock/unlock, general password, details of all users, online monitor, account limiter, **traffic control (data used, quotas, speed limits)**, delete expired, delete all, user backups (incl. daily auto-backup and **import of ADMRufu `.admrufu` backups**), account manager settings (user lists, select by name, temporary-user option, UTC/server dates, defaults) |
+| SSH accounts | New user, temporary user (minutes; shown when enabled), remove, renew (today + days), edit (password + connections), lock/unlock, general password, details of all users, online monitor, account limiter, **traffic control (data used, quotas, speed limits)**, delete expired, delete all, user backups (incl. daily auto-backup and **import of ADMRufu `.admrufu` backups**), account manager settings (user lists, select by name, temporary-user option, UTC/server dates, defaults), **SSH key login (optional)** |
 | Protocol configuration | Two-column list with `[ON]`/`[OFF]` and a port summary: SSH settings, Dropbear, SOCKS/WS proxy, Stunnel, SlowDNS, UDP-Custom *(Coming Soon)*, UDP-Hysteria, BadVPN-UDPGW, Squid, OpenVPN, Checkuser, FileBrowser *(Coming Soon)*, V2Ray/Xray, WireGuard |
-| Extra tools | SSL certificates, SSH/Dropbear banner, root password and access, kernel acceleration (BBR or any available algorithm), maintenance (RAM/disk/swap), torrent/port/keyword blocking, Fail2ban, DDoS protection, time zone, speedtest, plugin scripts *(Coming Soon)* |
+| Extra tools | SSL certificates, SSH/Dropbear banner, root password and access, kernel acceleration (BBR or any available algorithm), maintenance (RAM/disk/swap), torrent/port/keyword blocking, Fail2ban, DDoS protection, time zone, speedtest, plugin scripts *(Coming Soon)*, **live network traffic** |
 | Script settings | Dashboard blocks on/off, auto-start at login, panel name, system details, panel log, update, about |
 
 ## Implemented
@@ -123,14 +123,15 @@ panel from anywhere.
 | WireGuard | Server with NAT, clients with config + QR code, port change, NAT re-detection |
 | SSL | Let's Encrypt via certbot (auto-renewal refreshes service copies) and self-signed certificates |
 | Security | Torrent/keyword and spam-port blocking that only affects panel traffic, UFW helpers, Fail2ban (your own IP is never banned), DDoS protection (new connections per minute per IP, block minutes, whitelist) |
-| System | Live dashboard, BBR/congestion control, time zone, RAM/disk cleanup, swap file, speedtest, root password/login policy, auto-start at login |
+| SSH key login | Optional per account, on every OpenSSH and Dropbear port (and the proxies in front of them); the password keeps working. The panel makes an RSA (PEM, accepted by most tunnel apps) or Ed25519 key pair and shows the private key, or takes the user's own public key. The key lives in a root-owned `authorized_keys` and stops working while the account is locked (also by a data quota) or expired. Kept in backups |
+| Telegram bot | Manage SSH accounts from Telegram: create (also step by step, with the connection details sent back), trial, renew, delete (with a confirm button), password, login limit, lock/unlock, list, online, data used, quotas, speed limits, SSH keys (the private key comes as a file) and server status with live network traffic. Only the admins' Telegram IDs, in a private chat; set up from the menu (token from @BotFather, the admin is detected from a /start message). Python standard library only; connects out to api.telegram.org, opens no port |
+| System | Live dashboard, live network traffic (`nload`, installed on first use), BBR/congestion control, time zone, RAM/disk cleanup, swap file, speedtest, root password/login policy, auto-start at login |
 
 ## Coming Soon
 
 UDP-Custom, FileBrowser, HWID/token account modes,
 SSH post-login banner with account details, manually pasted
-certificates, scheduled tasks, plugin scripts, REST API, Telegram bot,
-WhatsApp bot. Details are in [docs/ROADMAP.md](docs/ROADMAP.md).
+certificates, scheduled tasks, plugin scripts, REST API, WhatsApp bot. Details are in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Command line
 
@@ -147,6 +148,8 @@ vpspanel quota  alice 50               # 50 GB data quota (0 = unlimited)
 vpspanel speed  alice 10               # 10 Mbit/s in each direction (0 = unlimited)
 vpspanel reset-traffic alice           # start the count again (unlocks a quota lock)
 vpspanel quota  bob 20 --xray          # the same for V2Ray/Xray users
+vpspanel key    alice                  # optional SSH key; prints the private key
+vpspanel summary alice                 # connection details for the customer
 ```
 
 ## Layout
@@ -159,6 +162,7 @@ vpspanel quota  bob 20 --xray          # the same for V2Ray/Xray users
 | `bin/vpspanel-authd` | Account check for Hysteria2 (127.0.0.1 only) |
 | `bin/vpspanel-checkuser` | Checkuser HTTP service |
 | `bin/vpspanel-dropbear` | Dropbear launcher |
+| `bin/vpspanel-tgbot` | Telegram bot |
 | `bin/vpspanel-dropbear-log` | Reads Dropbear's log: which account each Dropbear process serves (sessions, limits, traffic) |
 | `lib/common.sh` | Paths, config, colours, prompts, validation |
 | `lib/ui.sh` | Menu framework (frames, footers, two columns, Back/Exit, Coming Soon) |

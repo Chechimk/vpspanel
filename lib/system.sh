@@ -268,9 +268,11 @@ ssh_write_block() {
     sed -i "/^$SSH_BLOCK_BEGIN\$/,/^$SSH_BLOCK_END\$/d" "$SSHD_CONFIG"
     {
         echo "$SSH_BLOCK_BEGIN"
-        echo "# Panel accounts: password login for tunnels only, no shell access."
+        echo "# Panel accounts: password (or optional key) login for tunnels only, no shell access."
         echo "Match Group $VPSP_GROUP"
         echo "    PasswordAuthentication yes"
+        echo "    PubkeyAuthentication yes"
+        echo "    AuthorizedKeysFile .ssh/authorized_keys"
         echo "    AllowTcpForwarding yes"
         echo "    X11Forwarding no"
         echo "    AllowAgentForwarding no"
@@ -453,4 +455,32 @@ autostart_toggle() {
         printf '%s\n' "$AUTOSTART_LINE" >> /root/.bashrc
         ok "The panel will open automatically when root logs in over SSH."
     fi
+}
+
+# ---------------------------------------------------- live network traffic ---
+# Devices for the live view: the default-route device first, then the other
+# interfaces (VPN tunnels such as wg0 or tun0), without loopback.
+net_devices() {
+    local main d
+    main=$(sys_iface)
+    [[ -n $main ]] && printf '%s\n' "$main"
+    for d in /sys/class/net/*; do
+        d=${d##*/}
+        [[ $d == lo || $d == "$main" || ! -e /sys/class/net/$d ]] && continue
+        printf '%s\n' "$d"
+    done
+}
+
+# net_live - incoming and outgoing traffic of the server, live (nload).
+net_live() {
+    local -a devs
+    if [[ ! -t 0 || ! -t 1 ]]; then err "The live traffic view needs a terminal."; return 1; fi
+    if ! has_cmd nload; then
+        apt_install nload || { ui_pause; return 1; }
+    fi
+    mapfile -t devs < <(net_devices)
+    info "Live network traffic. Press q to return; the left/right arrow keys switch devices."
+    sleep 1
+    # -i 0 / -o 0: the graphs scale to the traffic instead of a fixed 10 Mbit/s.
+    nload -i 0 -o 0 -u h -U H "${devs[@]}"
 }

@@ -448,6 +448,7 @@ ssh_accounts_menu() {
                 "DELETE EXPIRED USERS|a_purge" "DELETE ALL USERS|a_delete_all" -
                 "USER BACKUPS|>backup_menu" -
                 "ACCOUNT MANAGER SETTINGS|>acctcfg_menu"
+                "SSH KEY LOGIN (OPTIONAL)|>key_menu"
                 "@SWITCH TO HWID/TOKEN MODE|soon")
         menu_show "SSH USER ADMINISTRATION" - "${items[@]}" || return 0
     done
@@ -568,7 +569,8 @@ extra_menu() {
         "TIME ZONE|>tz_menu" \
         - \
         "SPEEDTEST|run_speedtest" \
-        "PLUGIN SCRIPTS|soon"
+        "PLUGIN SCRIPTS|soon" \
+        "LIVE NETWORK TRAFFIC|!net_live"
     do :; done
 }
 
@@ -576,7 +578,7 @@ extra_menu() {
 api_menu() {
     while menu_show "API AND BOTS" - \
         "API INSTALLER|soon" \
-        "TELEGRAM BOT INSTALLER|soon" \
+        "TELEGRAM BOT INSTALLER|>tg_menu" \
         "WHATSAPP BOT INSTALLER|soon"
     do :; done
 }

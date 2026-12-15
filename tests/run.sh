@@ -18,10 +18,10 @@ static_tests() {
     section "Static checks"
     local f
     for f in "$ROOT"/bin/menu "$ROOT"/bin/vpspanel "$ROOT"/bin/vpspanel-dropbear "$ROOT"/lib/*.sh "$ROOT"/modules/*.sh \
-             "$ROOT"/install.sh "$ROOT"/quick-install.sh "$ROOT"/update.sh "$ROOT"/uninstall.sh "$ROOT"/tests/run.sh "$ROOT"/tests/xray.sh "$ROOT"/tests/traffic.sh; do
+             "$ROOT"/install.sh "$ROOT"/quick-install.sh "$ROOT"/update.sh "$ROOT"/uninstall.sh "$ROOT"/tests/run.sh "$ROOT"/tests/xray.sh "$ROOT"/tests/traffic.sh "$ROOT"/tests/keys.sh "$ROOT"/tests/tgbot.sh; do
         check "bash -n ${f#"$ROOT"/}" bash -n "$f"
     done
-    for f in vpspanel-wsproxy vpspanel-authd vpspanel-checkuser vpspanel-dropbear-log; do
+    for f in vpspanel-wsproxy vpspanel-authd vpspanel-checkuser vpspanel-dropbear-log vpspanel-tgbot; do
         check "python3 compiles bin/$f" python3 -m py_compile "$ROOT/bin/$f"
     done
     if command -v shellcheck > /dev/null; then
@@ -33,7 +33,7 @@ static_tests() {
 
 missing_files() {
     local rc=0 f
-    for f in update.sh uninstall.sh bin/vpspanel bin/vpspanel-dropbear bin/vpspanel-dropbear-log bin/vpspanel-wsproxy bin/vpspanel-authd bin/vpspanel-checkuser \
+    for f in update.sh uninstall.sh bin/vpspanel bin/vpspanel-dropbear bin/vpspanel-dropbear-log bin/vpspanel-tgbot bin/vpspanel-wsproxy bin/vpspanel-authd bin/vpspanel-checkuser \
              systemd/vpspanel-guard.service systemd/vpspanel-guard.timer docs/ROADMAP.md; do
         [[ -e $ROOT/$f ]] || { echo "missing: $f"; rc=1; }
     done
@@ -127,7 +127,7 @@ navigation_tests() {
     check "protocol list has two columns"     bash -c 'drive 2 0 x && grep -qE "\[1\]> SSH SETTINGS +\[ON\] +\[8\]> BADVPN-UDPGW" /tmp/vpsp-drive.out'
     check "x exits from a deep submenu"       bash -c 'drive 3 1 x && grep -q "SSL CERTIFICATE MANAGER" /tmp/vpsp-drive.out'
     check "invalid option is rejected"        bash -c 'drive 99 abc x && grep -q "Invalid option: 99" /tmp/vpsp-drive.out && grep -q "Invalid option: abc" /tmp/vpsp-drive.out'
-    check "Coming Soon items explain themselves" bash -c 'drive 4 2 k 0 x && grep -qi "Telegram bot installer is coming soon" /tmp/vpsp-drive.out && no_errors'
+    check "Coming Soon items explain themselves" bash -c 'drive 4 1 k 0 x && grep -qi "API installer is coming soon" /tmp/vpsp-drive.out && no_errors'
     check "end of input closes the menu"      bash -c 'drive 1; [[ $? -eq 0 ]]'
     check "0 on the main menu ends the session" bash -c 'drive 0; [[ $? -ne 124 ]] && grep -qE "$MAIN_RE" /tmp/vpsp-drive.out'
     check "Script settings and system details" bash -c 'drive 5 8 k 9 k 11 k 0 x && grep -q "Load average" /tmp/vpsp-drive.out && grep -q "Installed in" /tmp/vpsp-drive.out && no_errors'
@@ -227,6 +227,10 @@ export LIB
 . "$ROOT/tests/xray.sh"
 # shellcheck source=tests/traffic.sh
 . "$ROOT/tests/traffic.sh"
+# shellcheck source=tests/keys.sh
+. "$ROOT/tests/keys.sh"
+# shellcheck source=tests/tgbot.sh
+. "$ROOT/tests/tgbot.sh"
 
 # http_probe PORT REQUEST EXPECT... - send REQUEST, assert every EXPECT is in the reply.
 http_probe() {
@@ -405,9 +409,11 @@ if [[ ${1:-} != static ]]; then
         nav)       navigation_tests ;;
         accounts)  account_tests ;;
         traffic)   traffic_tests ;;
+        keys)      key_tests ;;
+        tgbot)     tgbot_tests ;;
         protocols) tunnel_tests; ssh_like_protocols; udp_and_vpn_protocols ;;
         xray)      xray_tests ;;
-        *)         navigation_tests; account_tests; traffic_tests; tunnel_tests; ssh_like_protocols; udp_and_vpn_protocols ;;
+        *)         navigation_tests; account_tests; traffic_tests; key_tests; tgbot_tests; tunnel_tests; ssh_like_protocols; udp_and_vpn_protocols ;;
     esac
     vpspanel delete-all > /dev/null 2>&1
     rm -f /root/vpsp-test-backup.tar.gz

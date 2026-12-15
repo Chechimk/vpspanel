@@ -53,7 +53,7 @@ total) 🟡
 | 3 | Manage accounts WireGuard (`wgClient`) | 🟡 | 3 Manage accounts (WireGuard) | Implemented |
 | 4 | Protocol configuration (`protocolos`) | 🟡 | 4 Protocol configuration | Implemented (partly Coming Soon) |
 | 5 | Extra tools (built into `menu`) | 🟡 | 5 Extra tools | Implemented (partly Coming Soon) |
-| 6 | Configure API and bots | 🟡 | 6 API and bots | Coming Soon |
+| 6 | Configure API and bots | 🟡 | 6 API and bots | Telegram bot implemented; API and WhatsApp Coming Soon |
 | 7 | Script configuration | 🟡 | 7 Panel settings | Implemented |
 | 8 | Language | 🟡 | (none) | VPSPanel is English-only |
 | 9 | Uninstall panel | 🟡 | 8 Uninstall panel | Implemented |
@@ -152,7 +152,7 @@ uninstall, user list), Telegram bot (`bottelegram`: ID, token, logs,
 start/stop), WhatsApp bot (`botWhatsapp`: QR or number pairing, allowed
 numbers).
 
-VPSPanel: 1 REST API · 2 Telegram bot · 3 WhatsApp bot. All Coming Soon.
+VPSPanel: 1 REST API (Coming Soon) · 2 Telegram bot (implemented) · 3 WhatsApp bot (Coming Soon).
 
 ## 7. Script configuration → Panel settings
 

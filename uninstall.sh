@@ -52,6 +52,7 @@ ddos_installed && ddos_uninstall
 [[ -f $AUTHD_UNIT ]] && { systemctl disable --now vpspanel-authd > /dev/null 2>&1; rm -f "$AUTHD_UNIT"; }
 fwb_remove; rm -rf "$FWB_DIR"; [[ -f $FWB_UNIT ]] && { systemctl disable vpspanel-firewall > /dev/null 2>&1; rm -f "$FWB_UNIT"; }
 tc_locked _tc_remove; rm -rf "$TC_DIR"
+tg_installed && tg_uninstall
 squid_installed && squid_uninstall
 if [[ -f $F2B_JAIL ]]; then rm -f "$F2B_JAIL"; systemctl try-restart fail2ban > /dev/null 2>&1; fi
 rm -f "$CERTBOT_HOOK"

@@ -33,6 +33,7 @@ Accounts
   lock    USER                      Lock an account and close its sessions
   unlock  USER                      Unlock an account
   info    USER                      Show one account
+  summary USER [PASS]               Connection details to give the customer (server, ports, expiry)
   list                              List all accounts
   online                            Show accounts with open sessions
   purge-expired                     Delete all expired accounts
@@ -45,6 +46,13 @@ Traffic control (add --xray for V2Ray/Xray users)
   speed   USER MBPS                 Speed limit in Mbit/s, each direction (0 = unlimited)
   reset-traffic USER|--all          Start the data count again (unlocks quota locks)
   traffic-apply                     Re-install the traffic counting rules
+
+SSH key login (optional; the password keeps working)
+  key     USER [rsa|ed25519]        Create a key pair for USER and print the private key
+  key-set USER "PUBLIC KEY"         Use the user's own public key instead
+  key-show USER                     Print the saved private key again
+  key-del USER                      Remove the key
+  keys                              List accounts with a key
 
 Maintenance
   enforce                           Apply expiry, login limits and quotas (run by the guard timer)
@@ -109,6 +117,37 @@ print_info() {
     printf 'Data used:   %s%s\n' "$(tc_usage_text ssh "$u")" "$(tc_flagged ssh "$u" && echo ' - quota used, account locked')"
     printf 'Speed limit: %s\n' "$(fmt_speed "$(tc_get ssh "$u" 5)")"
     printf 'Count since: %s\n' "$(fmt_date "$(tc_get ssh "$u" 9)")"
+    printf 'SSH key:     %s\n' "$(key_status "$u")"
+}
+
+# print_summary USER [PASS] - connection details to give the customer
+# (the same facts as the menu's "user created" screen, as plain text).
+print_summary() {
+    local u=$1 pass=${2:-} exp
+    _need_account "$u" || return 1
+    exp=$(db_field "$u" 2)
+    printf 'Server IP:    %s\n' "$(sys_ip)"
+    printf 'Username:     %s\n' "$u"
+    [[ -n $pass ]] && printf 'Password:     %s\n' "$pass"
+    if [[ $(db_field "$u" 5) == trial ]]; then printf 'Deleted at:   %s\n' "$(fmt_date "$exp")"
+    else printf 'Expires:      %s (%s day(s))\n' "$(fmt_date "$exp")" "$(days_left "$exp")"; fi
+    printf 'Connections:  %s\n' "$( [[ $(db_field "$u" 3) == 0 ]] && echo unlimited || db_field "$u" 3)"
+    (( $(tc_get ssh "$u" 2) > 0 )) && printf 'Data quota:   %s\n' "$(fmt_bytes "$(tc_get ssh "$u" 2)")"
+    (( $(tc_get ssh "$u" 5) > 0 )) && printf 'Speed limit:  %s\n' "$(fmt_speed "$(tc_get ssh "$u" 5)")"
+    key_has "$u" && printf 'SSH key:      %s\n' "$(key_status "$u")"
+    printf 'SSH ports:    %s\n' "$(ssh_ports)"
+    dropbear_installed && printf 'Dropbear:     %s\n' "$(dropbear_ports | paste -sd' ' -)"
+    [[ -n $(wsp_ports) ]] && printf 'WS/HTTP:      %s\n' "$(wsp_ports | paste -sd' ' -)"
+    [[ -s $STN_PORTS ]] && printf 'SSL/TLS:      %s\n' "$(cut -d: -f1 "$STN_PORTS" | paste -sd' ' -)"
+    [[ -s $SQUID_PORTS ]] && printf 'Squid:        %s\n' "$(paste -sd' ' "$SQUID_PORTS")"
+    [[ -n $(bv_ports) ]] && printf 'BadVPN UDPGW: %s\n' "$(bv_ports | paste -sd' ' -)"
+    sdns_installed && printf 'SlowDNS NS:   %s\n' "$(sdns_get NS)"
+    if hy_installed && [[ $(hy_get AUTH) == accounts ]]; then
+        printf 'Hysteria2:    UDP %s (login with this account)\n' "$(hy_get PORT)"
+        [[ -n $pass ]] && hy_link "$u" "$pass"
+    fi
+    ovpn_installed && printf 'OpenVPN:      %s %s (login with this account)\n' "$(ovpn_get PROTO | tr a-z A-Z)" "$(ovpn_get PORT)"
+    return 0
 }
 
 # print_traffic KIND [USER]
@@ -157,6 +196,7 @@ case $cmd in
     lock)    need $# 1; acct_lock "$1" && ok "Locked '$1'." ;;
     unlock)  need $# 1; acct_unlock "$1" && ok "Unlocked '$1'." ;;
     info)    need $# 1; print_info "$1" ;;
+    summary) need $# 1; print_summary "$1" "${2:-}" ;;
     list)    print_list ;;
     online)  print_online ;;
     purge-expired)
@@ -177,6 +217,20 @@ case $cmd in
     speed)         need $# 2; tc_set_speed "$KIND" "$1" "$2" && ok "Speed limit of '$1': $(fmt_speed "$(tc_get "$KIND" "$1" 5)")." ;;
     reset-traffic) need $# 1; tc_reset "$KIND" "$1" ;;
     traffic-apply) tc_enforce ;;
+    key)
+        need $# 1; f=$(key_new "$1" "${2:-rsa}") || exit 1
+        cat "$f"
+        printf 'Saved in %s. Key: %s\n' "$f" "$(key_status "$1")" >&2 ;;
+    key-set)  need $# 2; key_set "$1" "$2" && ok "Key login is on for '$1': $(key_status "$1")" ;;
+    key-show)
+        need $# 1
+        if [[ -f $KEY_OUT/$1.key ]]; then cat "$KEY_OUT/$1.key"
+        elif key_has "$1"; then err "'$1' uses its own public key; there is no private key here."; exit 1
+        else err "'$1' has no SSH key."; exit 1; fi ;;
+    key-del)  need $# 1; key_remove "$1" && ok "Key of '$1' removed; the password keeps working." ;;
+    keys)
+        printf '%-18s %-8s %5s %-9s %-6s %s\n' USER TYPE BITS STATE SAVED FINGERPRINT
+        while read -r u t b fp st saved; do printf '%-18s %-8s %5s %-9s %-6s %s\n' "$u" "$t" "$b" "$st" "$saved" "$fp"; done < <(key_list) ;;
     firewall-apply)
         if declare -F fwb_apply > /dev/null; then fwb_apply; fi ;;
     ddos-apply)  if declare -F ddos_apply > /dev/null; then ddos_apply; fi ;;

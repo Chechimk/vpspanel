@@ -2,7 +2,7 @@
 # vpspanel - shared helpers: paths, config, UI, logging, validation.
 # This file is sourced by the panel commands; it is never executed directly.
 
-VPSP_VERSION="0.4.0"
+VPSP_VERSION="0.5.0"
 
 # All paths can be overridden from the environment (used by the test suite).
 VPSP_HOME="${VPSP_HOME:-/opt/vpspanel}"

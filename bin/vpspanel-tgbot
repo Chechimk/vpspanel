@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""VPSPanel Telegram bot: manage panel accounts from Telegram.
+
+Reads /etc/vpspanel/tgbot.conf (TOKEN=, ADMINS=id,id, optional API_URL=) and
+long-polls the Telegram Bot API. Only admins - by Telegram user ID, in a
+private chat with the bot - can use it; anyone else is only told their ID.
+Every action runs the panel's own command line (bin/vpspanel) with an
+argument list, never through a shell. Python standard library only.
+"""
+
+import html
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+CLI = os.environ.get("VPSP_CLI", os.path.join(HERE, "vpspanel"))
+CONF = os.environ.get("VPSP_TGBOT_CONF", "/etc/vpspanel/tgbot.conf")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+MAX_TEXT = 3800                 # Telegram allows 4096 characters per message
+NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{1,31}$")
+
+HELP = """<b>VPSPanel bot</b> on <code>{host}</code>
+
+<b>SSH/Dropbear accounts</b>
+/create USER PASS DAYS [LIMIT] - new account (or just /create for questions)
+/trial USER PASS MINUTES [LIMIT] - temporary account
+/renew USER DAYS - expiry = today + DAYS
+/delete USER - delete (asks first)
+/passwd USER PASS - new password
+/limit USER N - simultaneous logins (0 = unlimited)
+/lock USER, /unlock USER
+/info USER - one account, /details USER - connection details
+/list - all accounts, /online - who is connected
+
+<b>Traffic control</b>
+/traffic [USER] - data used, quota, speed
+/quota USER GB - data quota (0 = unlimited)
+/speed USER MBPS - speed limit (0 = unlimited)
+/reset USER - start the data count again
+
+<b>SSH key login</b> (optional, the password keeps working)
+/key USER [rsa|ed25519] - new key; the private key comes as a file
+/delkey USER - remove the key
+
+<b>Server</b>
+/status - uptime, CPU, RAM, disk, live network traffic, accounts
+/id - your Telegram ID, /cancel - stop a question"""
+
+BUTTONS = {
+    "Create account": "/create", "Accounts": "/list", "Online": "/online",
+    "Data usage": "/traffic", "Server status": "/status", "Help": "/help",
+}
+KEYBOARD = {"keyboard": [[{"text": "Create account"}, {"text": "Accounts"}],
+                         [{"text": "Online"}, {"text": "Data usage"}],
+                         [{"text": "Server status"}, {"text": "Help"}]],
+            "resize_keyboard": True, "is_persistent": True}
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def load_conf():
+    conf = {}
+    with open(CONF, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                conf[k.strip()] = v.strip()
+    token = conf.get("TOKEN", "")
+    if not re.match(r"^[0-9]{5,15}:[A-Za-z0-9_-]{30,64}$", token):
+        raise SystemExit("tgbot.conf: TOKEN is missing or malformed")
+    admins = {int(a) for a in re.split(r"[ ,]+", conf.get("ADMINS", "")) if a.isdigit()}
+    if not admins:
+        raise SystemExit("tgbot.conf: ADMINS is empty")
+    api = conf.get("API_URL", "https://api.telegram.org").rstrip("/")
+    return token, admins, api
+
+
+class ApiError(Exception):
+    pass
+
+
+class Bot:
+    def __init__(self):
+        self.token, self.admins, self.api_url = load_conf()
+        self.offset = 0
+        self.flows = {}          # chat id -> {"flow": name, "data": {...}}
+        self.told = {}           # non-admin id -> last time we answered
+        self.host = socket.gethostname()
+
+    # ------------------------------------------------------------ Bot API --
+    def api(self, method, params=None, files=None, timeout=30):
+        url = "%s/bot%s/%s" % (self.api_url, self.token, method)
+        if files:
+            boundary = uuid.uuid4().hex
+            parts = []
+            for k, v in (params or {}).items():
+                parts.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                              % (boundary, k, v)).encode())
+            for field, (name, data) in files.items():
+                parts.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
+                              "Content-Type: application/octet-stream\r\n\r\n" % (boundary, field, name)).encode()
+                             + data + b"\r\n")
+            parts.append(("--%s--\r\n" % boundary).encode())
+            body, ctype = b"".join(parts), "multipart/form-data; boundary=" + boundary
+        else:
+            body, ctype = json.dumps(params or {}).encode(), "application/json"
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": ctype})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            # The Bot API answers errors with JSON; never log the URL (token).
+            try:
+                data = json.loads(e.read().decode())
+            except ValueError:
+                raise ApiError("HTTP %d" % e.code)
+        if not data.get("ok"):
+            raise ApiError(data.get("description", "request failed"))
+        return data.get("result")
+
+    def send(self, chat, text, markup=None, pre=False):
+        if pre:
+            text = "<pre>%s</pre>" % html.escape(text or "(no output)")
+        chunks = [text]
+        if len(text) > MAX_TEXT:
+            chunks, cur = [], ""
+            for line in text.split("\n"):
+                if len(cur) + len(line) + 1 > MAX_TEXT and cur:
+                    chunks.append(cur + ("</pre>" if pre else ""))
+                    cur = "<pre>" if pre else ""
+                cur += line + "\n"
+            chunks.append(cur)
+        for i, c in enumerate(chunks):
+            params = {"chat_id": chat, "text": c, "parse_mode": "HTML", "disable_web_page_preview": True}
+            if markup and i == len(chunks) - 1:
+                params["reply_markup"] = markup
+            self.api("sendMessage", params)
+
+    # -------------------------------------------------------- panel calls --
+    @staticmethod
+    def run(*args, timeout=180):
+        env = dict(os.environ, NO_COLOR="1", TERM="dumb")
+        try:
+            p = subprocess.run([CLI] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               stdin=subprocess.DEVNULL, timeout=timeout, env=env)
+        except subprocess.TimeoutExpired:
+            return 1, "", "The command took too long."
+        out = ANSI.sub("", p.stdout.decode(errors="replace")).strip()
+        err = ANSI.sub("", p.stderr.decode(errors="replace")).strip()
+        return p.returncode, out, err
+
+    def reply_run(self, chat, *args):
+        rc, out, err = self.run(*args)
+        text = "\n".join(t for t in (out, err) if t) or ("Done." if rc == 0 else "Failed.")
+        self.send(chat, ("" if rc == 0 else "Failed:\n") + text, pre=True)
+        return rc
+
+    # ------------------------------------------------------------ status --
+    @staticmethod
+    def _iface():
+        try:
+            with open("/proc/net/route") as f:
+                for line in f.readlines()[1:]:
+                    p = line.split()
+                    if p[1] == "00000000":
+                        return p[0]
+        except OSError:
+            pass
+        return None
+
+    @staticmethod
+    def _netdev(dev):
+        with open("/proc/net/dev") as f:
+            for line in f:
+                if line.strip().startswith(dev + ":"):
+                    v = line.split(":", 1)[1].split()
+                    return int(v[0]), int(v[8])
+        return 0, 0
+
+    @staticmethod
+    def _bytes(n):
+        for unit in ("B", "KB", "MB", "GB", "TB"):
+            if n < 1024 or unit == "TB":
+                return ("%d %s" % (n, unit)) if unit == "B" else ("%.2f %s" % (n, unit))
+            n /= 1024.0
+
+    @staticmethod
+    def _bits(n):
+        for unit in ("bit/s", "kbit/s", "Mbit/s", "Gbit/s"):
+            if n < 1000 or unit == "Gbit/s":
+                return "%.1f %s" % (n, unit)
+            n /= 1000.0
+
+    def status_text(self):
+        lines = ["Server:      %s" % self.host]
+        try:
+            with open("/proc/uptime") as f:
+                up = int(float(f.read().split()[0]))
+            lines.append("Uptime:      %dd %dh %dm" % (up // 86400, up % 86400 // 3600, up % 3600 // 60))
+            with open("/proc/loadavg") as f:
+                load = " ".join(f.read().split()[:3])
+            lines.append("CPU load:    %s (%d CPUs)" % (load, os.cpu_count() or 1))
+            mem = {}
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    k, v = line.split(":", 1)
+                    mem[k] = int(v.split()[0]) * 1024
+            used = mem["MemTotal"] - mem.get("MemAvailable", mem.get("MemFree", 0))
+            lines.append("RAM:         %s / %s (%d%%)" % (self._bytes(used), self._bytes(mem["MemTotal"]),
+                                                       used * 100 // mem["MemTotal"]))
+            st = os.statvfs("/")
+            total, free = st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
+            lines.append("Disk /:      %s / %s (%d%%)" % (self._bytes(total - free), self._bytes(total),
+                                                        (total - free) * 100 // max(total, 1)))
+        except (OSError, KeyError, ValueError):
+            pass
+        dev = self._iface()
+        if dev:
+            rx1, tx1 = self._netdev(dev)
+            time.sleep(1)
+            rx2, tx2 = self._netdev(dev)
+            lines.append("Network:     %s" % dev)
+            lines.append("  Incoming:  %s now, %s since boot" % (self._bits((rx2 - rx1) * 8), self._bytes(rx2)))
+            lines.append("  Outgoing:  %s now, %s since boot" % (self._bits((tx2 - tx1) * 8), self._bytes(tx2)))
+        rc, out, _ = self.run("list")
+        m = re.search(r"^(\d+) account\(s\)", out, re.M)
+        rc2, online, _ = self.run("online")
+        sessions = sum(int(l.split()[1]) for l in online.splitlines()[1:] if len(l.split()) >= 2 and l.split()[1].isdigit())
+        lines.append("Accounts:    %s, %d session(s) online" % (m.group(1) if m else "?", sessions))
+        return "\n".join(lines)
+
+    # ---------------------------------------------------------- commands --
+    def cmd_create(self, chat, args, trial=False):
+        if len(args) < 3:
+            if not args:
+                self.flows[chat] = {"flow": "trial" if trial else "create", "data": {}}
+                self.send(chat, "New %s account. Send the <b>user name</b> (or /cancel)."
+                          % ("temporary" if trial else "SSH"))
+                return
+            self.send(chat, "Usage: /%s USER PASS %s [LIMIT]" % ("trial" if trial else "create",
+                                                                  "MINUTES" if trial else "DAYS"))
+            return
+        user, pw, n = args[0], args[1], args[2]
+        limit = args[3] if len(args) > 3 else ("1" if trial else "0")
+        rc, out, err = self.run("trial" if trial else "create", user, pw, n, limit)
+        if rc != 0:
+            self.send(chat, "Failed:\n" + (err or out), pre=True)
+            return
+        rc, out, err = self.run("summary", user, pw)
+        self.send(chat, "<b>%s created</b>\n<pre>%s</pre>" % ("Temporary account" if trial else "Account",
+                                                            html.escape(out or err)))
+
+    def flow_step(self, chat, text):
+        st = self.flows[chat]
+        d = st["data"]
+        text = text.strip()
+        if "user" not in d:
+            if not NAME_RE.match(text):
+                self.send(chat, "Use 2-32 lowercase letters, digits, '_' or '-', starting with a letter. Try again.")
+                return
+            d["user"] = text
+            self.send(chat, "Send the <b>password</b> (3-64 characters, no spaces or ':').")
+        elif "pass" not in d:
+            if not re.match(r"^[^\s:]{3,64}$", text):
+                self.send(chat, "3-64 characters, no spaces or ':'. Try again.")
+                return
+            d["pass"] = text
+            self.send(chat, "How many <b>%s</b>?" % ("minutes" if st["flow"] == "trial" else "days"))
+        elif "n" not in d:
+            if not text.isdigit() or int(text) < 1:
+                self.send(chat, "Send a number.")
+                return
+            d["n"] = text
+            self.send(chat, "How many <b>simultaneous connections</b>? (0 = unlimited)")
+        else:
+            if not text.isdigit():
+                self.send(chat, "Send a number (0 = unlimited).")
+                return
+            del self.flows[chat]
+            self.cmd_create(chat, [d["user"], d["pass"], d["n"], text], trial=st["flow"] == "trial")
+
+    def cmd_key(self, chat, args):
+        if not args:
+            self.send(chat, "Usage: /key USER [rsa|ed25519]")
+            return
+        kind = args[1] if len(args) > 1 else "rsa"
+        rc, out, err = self.run("key", args[0], kind)
+        if rc != 0 or "PRIVATE KEY" not in out:
+            self.send(chat, "Failed:\n" + (err or out), pre=True)
+            return
+        caption = "SSH key for %s. %s\nThe password keeps working too." % (args[0], err.splitlines()[-1] if err else "")
+        self.api("sendDocument", {"chat_id": chat, "caption": caption[:1000]},
+                 files={"document": ("%s.key" % args[0], (out + "\n").encode())})
+
+    def cmd_delete(self, chat, args):
+        if len(args) != 1 or not NAME_RE.match(args[0]):
+            self.send(chat, "Usage: /delete USER")
+            return
+        rc, out, err = self.run("info", args[0])
+        if rc != 0:
+            self.send(chat, err or out, pre=True)
+            return
+        self.send(chat, "Delete <b>%s</b> and close its sessions?" % html.escape(args[0]),
+                  markup={"inline_keyboard": [[{"text": "Yes, delete %s" % args[0], "callback_data": "del:" + args[0]},
+                                               {"text": "Cancel", "callback_data": "cancel"}]]})
+
+    SIMPLE = {  # command: (CLI command, number of arguments, usage)
+        "/renew": ("renew", 2, "/renew USER DAYS"),
+        "/passwd": ("passwd", 2, "/passwd USER PASS"),
+        "/limit": ("limit", 2, "/limit USER N"),
+        "/lock": ("lock", 1, "/lock USER"),
+        "/unlock": ("unlock", 1, "/unlock USER"),
+        "/info": ("info", 1, "/info USER"),
+        "/details": ("summary", 1, "/details USER"),
+        "/quota": ("quota", 2, "/quota USER GB"),
+        "/speed": ("speed", 2, "/speed USER MBPS"),
+        "/reset": ("reset-traffic", 1, "/reset USER"),
+        "/delkey": ("key-del", 1, "/delkey USER"),
+    }
+
+    def handle_admin(self, chat, text):
+        if chat in self.flows and not text.startswith("/"):
+            text = BUTTONS.get(text, text)
+            if not text.startswith("/"):
+                self.flow_step(chat, text)
+                return
+        text = BUTTONS.get(text, text)
+        parts = text.split()
+        if not parts:
+            return
+        cmd = parts[0].split("@", 1)[0].lower()
+        args = parts[1:]
+        if cmd != "/cancel":
+            self.flows.pop(chat, None)
+        if cmd in ("/start", "/help"):
+            self.send(chat, HELP.format(host=html.escape(self.host)), markup=KEYBOARD)
+        elif cmd == "/cancel":
+            self.flows.pop(chat, None)
+            self.send(chat, "Cancelled.")
+        elif cmd == "/id":
+            self.send(chat, "Your Telegram ID: <code>%d</code>" % chat)
+        elif cmd == "/create":
+            self.cmd_create(chat, args)
+        elif cmd == "/trial":
+            self.cmd_create(chat, args, trial=True)
+        elif cmd == "/delete":
+            self.cmd_delete(chat, args)
+        elif cmd == "/key":
+            self.cmd_key(chat, args)
+        elif cmd == "/list":
+            self.reply_run(chat, "list")
+        elif cmd == "/online":
+            self.reply_run(chat, "online")
+        elif cmd == "/traffic":
+            self.reply_run(chat, "traffic", *args[:1])
+        elif cmd == "/status":
+            self.send(chat, self.status_text(), pre=True)
+        elif cmd in self.SIMPLE:
+            cli, n, usage = self.SIMPLE[cmd]
+            if len(args) != n:
+                self.send(chat, "Usage: " + usage)
+            else:
+                self.reply_run(chat, cli, *args)
+        else:
+            self.send(chat, "Unknown command. Send /help for the list.")
+
+    def handle_callback(self, cq):
+        uid = cq.get("from", {}).get("id")
+        msg = cq.get("message") or {}
+        chat = msg.get("chat", {}).get("id")
+        data = cq.get("data", "")
+        self.api("answerCallbackQuery", {"callback_query_id": cq["id"]})
+        if uid not in self.admins or chat != uid:
+            return
+        if data.startswith("del:") and NAME_RE.match(data[4:]):
+            rc, out, err = self.run("delete", data[4:])
+            text = (out or err or "Done.") if rc == 0 else "Failed: " + (err or out)
+        else:
+            text = "Cancelled."
+        self.api("editMessageText", {"chat_id": chat, "message_id": msg.get("message_id"),
+                                     "text": text[:MAX_TEXT]})
+
+    def handle(self, upd):
+        if "callback_query" in upd:
+            self.handle_callback(upd["callback_query"])
+            return
+        msg = upd.get("message")
+        if not msg or "text" not in msg:
+            return
+        chat = msg.get("chat", {})
+        uid = msg.get("from", {}).get("id")
+        if chat.get("type") != "private":
+            return                      # never answer in groups
+        if uid not in self.admins:
+            now = time.time()
+            if now - self.told.get(uid, 0) > 30:
+                self.told[uid] = now
+                self.send(chat["id"], "This bot is private. Your Telegram ID: <code>%d</code>" % uid)
+            return
+        try:
+            self.handle_admin(chat["id"], msg["text"])
+        except ApiError:
+            raise
+        except Exception as e:          # report, keep running
+            log("command failed: %s: %s" % (type(e).__name__, e))
+            self.send(chat["id"], "Internal error: %s" % html.escape(type(e).__name__))
+
+    # -------------------------------------------------------------- loop --
+    def setup(self):
+        me = self.api("getMe")
+        self.api("deleteWebhook", {"drop_pending_updates": False})
+        cmds = [("help", "All commands"), ("create", "New SSH account"), ("list", "All accounts"),
+                ("online", "Who is connected"), ("traffic", "Data used"), ("status", "Server status"),
+                ("renew", "Renew an account"), ("delete", "Delete an account"), ("key", "SSH key for an account"),
+                ("cancel", "Stop a question")]
+        try:
+            self.api("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in cmds]})
+        except ApiError:
+            pass
+        log("bot @%s ready, %d admin(s)" % (me.get("username", "?"), len(self.admins)))
+
+    def loop(self):
+        delay = 5
+        while True:
+            try:
+                self.setup()
+                break
+            except (ApiError, OSError, ValueError) as e:
+                log("cannot reach the Bot API: %s (retrying in %ds)" % (e, delay))
+                time.sleep(delay)
+                delay = min(delay * 2, 300)
+        while True:
+            try:
+                ups = self.api("getUpdates", {"offset": self.offset, "timeout": 50,
+                                              "allowed_updates": ["message", "callback_query"]}, timeout=70)
+            except (ApiError, OSError, ValueError) as e:
+                log("getUpdates failed: %s" % e)
+                time.sleep(5)
+                continue
+            for upd in ups or []:
+                self.offset = max(self.offset, upd.get("update_id", 0) + 1)
+                try:
+                    self.handle(upd)
+                except (ApiError, OSError, ValueError) as e:
+                    log("update %s failed: %s" % (upd.get("update_id"), e))
+
+
+if __name__ == "__main__":
+    try:
+        Bot().loop()
+    except KeyboardInterrupt:
+        pass

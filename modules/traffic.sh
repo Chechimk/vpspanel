@@ -303,12 +303,13 @@ _tc_ssh_quota() {
         acct_os_exists "$u" || continue
         if (( over )); then
             if ! acct_is_locked "$u"; then
-                usermod -L "$u" && acct_kill_sessions "$u"
+                usermod -L "$u" && _hook key_sync "$u" && acct_kill_sessions "$u"
                 [[ $flag == Q ]] || log_event "traffic: $u locked, data quota used ($(fmt_bytes "$(tc_used ssh "$u")"))"
                 _tc_set ssh "$u" 6 Q
             fi
         elif [[ $flag == Q ]]; then
             acct_is_locked "$u" && usermod -U "$u"
+            _hook key_sync "$u"
             _tc_set ssh "$u" 6 -
             log_event "traffic: $u unlocked (under its data quota)"
         fi
@@ -323,6 +324,7 @@ _tc_enforce() {
         local u
         for u in $(awk -F: '$6 == "Q" { print $1 }' "$(tc_file ssh)" 2>/dev/null); do
             acct_os_exists "$u" && acct_is_locked "$u" && usermod -U "$u"
+            _hook key_sync "$u"
             _tc_set ssh "$u" 6 -
             log_event "traffic: $u unlocked (counting switched off)"
         done

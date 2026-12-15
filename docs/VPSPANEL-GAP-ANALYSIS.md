@@ -95,7 +95,7 @@ Observation marks for the ADMRufu column follow the structure document:
 | Feature | ADMRufu2.0 | VPSPanel before | Gap | Pri | Now |
 |---|---|---|---|---|---|
 | API | 🔬 Unix socket, `/server /ssh /token /hwid` | Coming Soon | — | P2 | Coming Soon |
-| Telegram / WhatsApp bots | ❔ not installed | Coming Soon | — | P2 | Coming Soon |
+| Telegram / WhatsApp bots | ❔ not installed | Coming Soon | — | P2 | Telegram bot implemented; WhatsApp Coming Soon |
 
 ## Things VPSPanel deliberately does differently
 
