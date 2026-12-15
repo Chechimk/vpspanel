@@ -6,7 +6,7 @@ ADMRufu2.0 panel as observed in a running installation
 ([docs/ADMRUFU-FULL-STRUCTURE.md](docs/ADMRUFU-FULL-STRUCTURE.md)), but every
 line of code is original. It is English-only and needs no activation key.
 
-> **Status: v0.3.0 (development branch `develop`).** Everything listed under
+> **Status: v0.4.0.** Everything listed under
 > "Implemented" was tested in disposable Ubuntu 22.04 and 24.04 containers,
 > with real client traffic wherever a client could be run (see "Testing").
 > Items marked *Coming Soon* in the menu are not implemented yet; selecting
