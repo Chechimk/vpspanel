@@ -98,7 +98,7 @@ panel from anywhere.
 
 | Screen | Options |
 |---|---|
-| SSH accounts | New user, temporary user (minutes; shown when enabled), remove, renew (today + days), edit (password + connections), lock/unlock, general password, details of all users, online monitor, account limiter, delete expired, delete all, user backups (incl. daily auto-backup and **import of ADMRufu `.admrufu` backups**), account manager settings (user lists, select by name, temporary-user option, UTC/server dates, defaults) |
+| SSH accounts | New user, temporary user (minutes; shown when enabled), remove, renew (today + days), edit (password + connections), lock/unlock, general password, details of all users, online monitor, account limiter, **traffic control (data used, quotas, speed limits)**, delete expired, delete all, user backups (incl. daily auto-backup and **import of ADMRufu `.admrufu` backups**), account manager settings (user lists, select by name, temporary-user option, UTC/server dates, defaults) |
 | Protocol configuration | Two-column list with `[ON]`/`[OFF]` and a port summary: SSH settings, Dropbear, SOCKS/WS proxy, Stunnel, SlowDNS, UDP-Custom *(Coming Soon)*, UDP-Hysteria, BadVPN-UDPGW, Squid, OpenVPN, Checkuser, FileBrowser *(Coming Soon)*, V2Ray/Xray, WireGuard |
 | Extra tools | SSL certificates, SSH/Dropbear banner, root password and access, kernel acceleration (BBR or any available algorithm), maintenance (RAM/disk/swap), torrent/port/keyword blocking, Fail2ban, DDoS protection, time zone, speedtest, plugin scripts *(Coming Soon)* |
 | Script settings | Dashboard blocks on/off, auto-start at login, panel name, system details, panel log, update, about |
@@ -107,7 +107,8 @@ panel from anywhere.
 
 | Area | What works |
 |---|---|
-| SSH accounts | Linux users in `vpsusers` with no shell; passwords are stored only as system hashes. Expiry, login limits (enforced every minute), lock/unlock, temporary users deleted after N minutes, general password, backups with password hashes, ADMRufu backup import |
+| SSH accounts | Linux users in `vpsusers` with no shell; passwords are stored only as system hashes. Expiry, login limits (enforced every minute, OpenSSH and Dropbear sessions), lock/unlock, temporary users deleted after N minutes, general password, backups with password hashes (and quotas/speed limits), ADMRufu backup import |
+| Traffic control | **Data used per account** (upload + download, counted in the kernel, updated every minute), **data quotas** (an SSH account is locked and its sessions closed when it uses its quota; an Xray user is left out of the configuration; reset or renew to let it in again) and **speed limits** per account in each direction. OpenSSH tunnels are matched by owner; Dropbear sessions are mapped from Dropbear's log and their connections marked (`conntrack`); Xray users are counted by Xray's statistics API and limited through a marked outbound. Defaults for new accounts, "new count on renewal", and a switch that removes every rule. Hysteria2 and OpenVPN logins are not counted yet |
 | OpenSSH | Change ports. The port you are connected through can't be removed, and the change is checked with `sshd -t` and rolled back on error. Ubuntu socket activation is handled |
 | Dropbear | Several ports, manual edit, banner, status/restart/start-stop (distribution `dropbear-bin`) |
 | SOCKS/WS proxy | Original Python 3 proxy, one systemd instance per port. **Direct** mode: answers the HTTP/WebSocket payload with a chosen status (200, 101, ...), optional custom header and mini-banner, then relays to SSH/Dropbear; split payloads handled. **CONNECT** mode: HTTP CONNECT limited to this server's own ports (never an open proxy) |
@@ -118,7 +119,7 @@ panel from anywhere.
 | Squid | HTTP CONNECT proxy restricted to this server only. Logs. The original config is restored on removal |
 | OpenVPN | TCP or UDP, port, cipher, DNS choice. **Clients log in with their panel SSH account** (PAM; expired and locked accounts are refused). One client file, which contains no private key |
 | Checkuser | Same HTTP API as ADMRufu (`GET /` online count, `POST /checkuser {"user":...}` expiry as DDMMYYYY or epoch, UTC or server time); runs unprivileged |
-| V2Ray / Xray | Official Xray-core release, SHA-256 verified, unprivileged. A step-by-step wizard (Back at every step) built from a compatibility table checked against Xray-core v26.11: **VLESS, VMess, Trojan, Shadowsocks (AEAD and 2022), Hysteria2 (Xray-native), MASQUE**, plus SOCKS5, HTTP/HTTPS proxy and Tunnel (dokodemo-door); transports **RAW (+HTTP header), XHTTP (incl. HTTP/3), gRPC, WebSocket, HTTPUpgrade, mKCP (FinalMask obfuscation), Hysteria, MASQUE**; security **none, TLS (SNI, ALPN, min version, fingerprint), REALITY (generated keys, short ID, SpiderX)**; **Vision flow** only where valid (client-only `-udp443`); **VLESS Encryption**. Add, edit, view, enable/disable, remove. Users with expiry in every inbound; share links, QR codes and complete client JSON. Every change is tested with `xray run -test` and rolled back if Xray does not start. See [docs/XRAY-COMPATIBILITY.md](docs/XRAY-COMPATIBILITY.md) |
+| V2Ray / Xray | Official Xray-core release, SHA-256 verified, unprivileged. A step-by-step wizard (Back at every step) built from a compatibility table checked against Xray-core v26.11: **VLESS, VMess, Trojan, Shadowsocks (AEAD and 2022), Hysteria2 (Xray-native), MASQUE**, plus SOCKS5, HTTP/HTTPS proxy and Tunnel (dokodemo-door); transports **RAW (+HTTP header), XHTTP (incl. HTTP/3), gRPC, WebSocket, HTTPUpgrade, mKCP (FinalMask obfuscation), Hysteria, MASQUE**; security **none, TLS (SNI, ALPN, min version, fingerprint), REALITY (generated keys, short ID, SpiderX)**; **Vision flow** only where valid (client-only `-udp443`); **VLESS Encryption**. Add, edit, view, enable/disable, remove. Users with expiry in every inbound, with data quotas and speed limits; share links, QR codes and complete client JSON. Every change is tested with `xray run -test` and rolled back if Xray does not start. See [docs/XRAY-COMPATIBILITY.md](docs/XRAY-COMPATIBILITY.md) |
 | WireGuard | Server with NAT, clients with config + QR code, port change, NAT re-detection |
 | SSL | Let's Encrypt via certbot (auto-renewal refreshes service copies) and self-signed certificates |
 | Security | Torrent/keyword and spam-port blocking that only affects panel traffic, UFW helpers, Fail2ban (your own IP is never banned), DDoS protection (new connections per minute per IP, block minutes, whitelist) |
@@ -126,7 +127,7 @@ panel from anywhere.
 
 ## Coming Soon
 
-UDP-Custom, FileBrowser, HWID/token account modes, Xray traffic accounting,
+UDP-Custom, FileBrowser, HWID/token account modes,
 SSH post-login banner with account details, manually pasted
 certificates, scheduled tasks, plugin scripts, REST API, Telegram bot,
 WhatsApp bot. Details are in [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -141,6 +142,11 @@ vpspanel renew  alice 30               # expiry = today + 30 days
 vpspanel import-admrufu /root/ADMRufu/userSSH/backups_users_DATE.admrufu
 vpspanel list
 vpspanel backup
+vpspanel traffic                       # data used, quota and speed of each account
+vpspanel quota  alice 50               # 50 GB data quota (0 = unlimited)
+vpspanel speed  alice 10               # 10 Mbit/s in each direction (0 = unlimited)
+vpspanel reset-traffic alice           # start the count again (unlocks a quota lock)
+vpspanel quota  bob 20 --xray          # the same for V2Ray/Xray users
 ```
 
 ## Layout
@@ -153,6 +159,7 @@ vpspanel backup
 | `bin/vpspanel-authd` | Account check for Hysteria2 (127.0.0.1 only) |
 | `bin/vpspanel-checkuser` | Checkuser HTTP service |
 | `bin/vpspanel-dropbear` | Dropbear launcher |
+| `bin/vpspanel-dropbear-log` | Reads Dropbear's log: which account each Dropbear process serves (sessions, limits, traffic) |
 | `lib/common.sh` | Paths, config, colours, prompts, validation |
 | `lib/ui.sh` | Menu framework (frames, footers, two columns, Back/Exit, Coming Soon) |
 | `lib/accounts.sh` | SSH account database, enforcement, backups, ADMRufu import |

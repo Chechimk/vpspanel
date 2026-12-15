@@ -70,7 +70,7 @@ ADMRufu `sbin/userSSH` (+ its own `sbin/useradd`). Item labels in string-table o
 | Remove user | 3 Remove user | Implemented |
 | Renew user | 4 Renew user | Implemented |
 | Edit user | 5 Change password | Implemented |
-| Edit traffic use and limits | 6 Change connection limit | Implemented (traffic quotas: Coming Soon) |
+| Edit traffic use and limits | 6 Change connection limit; Traffic control | Implemented (data used, quotas, speed limits) |
 | Lock/unlock user | 7 Lock / unlock user | Implemented |
 | Configure general password | (none) | Not planned: tied to ADMRufu's HWID/token modes |
 | Details of all users | 8 User details | Implemented |

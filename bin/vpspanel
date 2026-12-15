@@ -39,8 +39,15 @@ Accounts
   delete-all                        Delete every panel account
   repair                            Drop records of users removed outside the panel
 
+Traffic control (add --xray for V2Ray/Xray users)
+  traffic [USER]                    Data used, quota and speed limit of each account
+  quota   USER GB                   Data quota in GB, e.g. 50 or 0.5 (0 = unlimited)
+  speed   USER MBPS                 Speed limit in Mbit/s, each direction (0 = unlimited)
+  reset-traffic USER|--all          Start the data count again (unlocks quota locks)
+  traffic-apply                     Re-install the traffic counting rules
+
 Maintenance
-  enforce                           Apply expiry and login limits (run by the guard timer)
+  enforce                           Apply expiry, login limits and quotas (run by the guard timer)
   backup  [FILE]                    Back up accounts (default $VPSP_BACKUP_DIR/vpspanel-backup-DATE.tar.gz)
   restore FILE                      Restore accounts from a backup
   import-admrufu FILE               Create accounts from an ADMRufu2.0 user backup (.admrufu)
@@ -56,7 +63,7 @@ need() { (( $1 >= $2 )) || { usage >&2; exit 2; }; }
 
 print_list() {
     local u st exp days limit on total=0
-    printf '%-18s %-8s %-17s %5s %5s %6s\n' USER STATUS EXPIRES DAYS LIMIT ONLINE
+    printf '%-18s %-8s %-17s %5s %5s %6s  %s\n' USER STATUS EXPIRES DAYS LIMIT ONLINE DATA
     for u in $(db_users); do
         acct_os_exists "$u" || { printf '%-18s %s\n' "$u" "MISSING (run repair)"; continue; }
         st=$(acct_status "$u"); exp=$(db_field "$u" 2); limit=$(db_field "$u" 3)
@@ -68,7 +75,7 @@ print_list() {
             EXPIRED) st="${C_RED}EXPIRED${C_RST}" ;;
             LOCKED)  st="${C_YLW}LOCKED ${C_RST}" ;;
         esac
-        printf '%-18s %s  %-17s %5s %5s %6s\n' "$u" "$st" "$(fmt_date "$exp")" "$days" "$limit" "$on"
+        printf '%-18s %s  %-17s %5s %5s %6s  %s\n' "$u" "$st" "$(fmt_date "$exp")" "$days" "$limit" "$on" "$(tc_usage_text ssh "$u")"
         total=$((total + 1))
     done
     printf '\n%d account(s). T = trial.\n' "$total"
@@ -99,9 +106,31 @@ print_info() {
     printf 'Expires:     %s (%s day(s) left)\n' "$(fmt_date "$exp")" "$(days_left "$exp")"
     printf 'Login limit: %s\n' "$(db_field "$u" 3)"
     printf 'Online:      %s\n' "$(acct_sessions "$u")"
+    printf 'Data used:   %s%s\n' "$(tc_usage_text ssh "$u")" "$(tc_flagged ssh "$u" && echo ' - quota used, account locked')"
+    printf 'Speed limit: %s\n' "$(fmt_speed "$(tc_get ssh "$u" 5)")"
+    printf 'Count since: %s\n' "$(fmt_date "$(tc_get ssh "$u" 9)")"
+}
+
+# print_traffic KIND [USER]
+print_traffic() {
+    local kind=$1 name used quota speed flag since any=0
+    printf '%-20s %11s %11s %6s %14s  %s\n' USER USED QUOTA USE% SPEED SINCE
+    while read -r name used quota speed flag since; do
+        [[ -z ${2:-} || $2 == "$name" ]] || continue
+        any=1
+        printf '%-20s %11s %11s %6s %14s  %s%s\n' "$name" "$(fmt_bytes "$used")" \
+            "$( (( quota > 0 )) && fmt_bytes "$quota" || echo -)" "$( (( quota > 0 )) && echo "$(( used * 100 / quota ))%" || echo -)" \
+            "$(fmt_speed "$speed")" "$(fmt_date "$since")" "$( [[ $flag == Q ]] && echo '  QUOTA USED')"
+    done < <(tc_report "$kind")
+    (( any )) || { [[ -n ${2:-} ]] && { err "No account '$2'."; return 1; }; echo "There are no accounts."; }
+    return 0
 }
 
 cmd=${1:-help}; shift || true
+# --xray anywhere: the traffic commands act on V2Ray/Xray users.
+KIND=ssh; args=()
+for a in "$@"; do if [[ $a == --xray ]]; then KIND=xray; else args+=("$a"); fi; done
+set -- "${args[@]}"
 case $cmd in
     help|-h|--help) usage; exit 0 ;;
     version|--version) echo "$VPSP_VERSION"; exit 0 ;;
@@ -141,7 +170,13 @@ case $cmd in
         if [[ -n $removed ]]; then printf 'Dropped: %s\n' $removed; else echo "Nothing to repair."; fi ;;
     enforce)
         acct_enforce
+        tc_enforce
         if declare -F xray_enforce > /dev/null; then xray_enforce; fi ;;
+    traffic)       print_traffic "$KIND" "${1:-}" ;;
+    quota)         need $# 2; tc_set_quota "$KIND" "$1" "$2" && ok "Quota of '$1': $(tc_usage_text "$KIND" "$1")." ;;
+    speed)         need $# 2; tc_set_speed "$KIND" "$1" "$2" && ok "Speed limit of '$1': $(fmt_speed "$(tc_get "$KIND" "$1" 5)")." ;;
+    reset-traffic) need $# 1; tc_reset "$KIND" "$1" ;;
+    traffic-apply) tc_enforce ;;
     firewall-apply)
         if declare -F fwb_apply > /dev/null; then fwb_apply; fi ;;
     ddos-apply)  if declare -F ddos_apply > /dev/null; then ddos_apply; fi ;;
@@ -160,7 +195,7 @@ rc=$?
 
 # Keep the Checkuser status file current after account changes.
 case $cmd in
-    create|trial|delete|renew|edit|lock|unlock|purge-expired|delete-all|restore|import-admrufu|enforce)
+    create|trial|delete|renew|edit|lock|unlock|purge-expired|delete-all|restore|import-admrufu|enforce|quota|reset-traffic)
         if declare -F cu_refresh > /dev/null; then cu_refresh; fi ;;
 esac
 exit "$rc"

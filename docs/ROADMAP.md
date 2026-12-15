@@ -8,7 +8,8 @@ comparison with ADMRufu2.0 is in [VPSPANEL-GAP-ANALYSIS.md](VPSPANEL-GAP-ANALYSI
 - **HWID / token account modes.** ADMRufu creates a Linux user named after
   the device ID; how HTTP Custom then authenticates was not observed, so this
   waits for a client test.
-- Per-user traffic quotas and usage accounting.
+- Traffic counting for Hysteria2 and OpenVPN logins (SSH, Dropbear and Xray
+  are counted; see Traffic control).
 - SSH post-login banner that shows the account's name, expiry and days left
   (ADMRufu does it through PAM).
 
@@ -16,7 +17,7 @@ comparison with ADMRufu2.0 is in [VPSPANEL-GAP-ANALYSIS.md](VPSPANEL-GAP-ANALYSI
 - **UDP-Custom**: ADMRufu ships a closed-source binary; an open-source server
   that speaks the same client protocol has not been identified.
 - **FileBrowser** (open-source web file manager).
-- **Xray**: traffic accounting (stats API). REALITY, VLESS Encryption and the other transports are implemented (see XRAY-COMPATIBILITY.md).
+- **Xray**: REALITY, VLESS Encryption, the other transports and traffic control (statistics API, quotas, speed limits) are implemented (see XRAY-COMPATIBILITY.md).
 
 ## Tools
 - Manually pasted (or downloaded .zip) certificates in the SSL manager.

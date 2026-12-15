@@ -9,7 +9,9 @@
 #
 # kind is "normal" or "trial". Passwords are never stored by the panel.
 
-# Process names that represent one client session.
+# Process names that represent one client session. Dropbear serves tunnels
+# from root processes; bin/vpspanel-dropbear-log records which account each
+# one belongs to (tc_dropbear_pids in modules/traffic.sh).
 VPSP_SESSION_RE='^(sshd|sshd-session|dropbear)$'
 
 # -------------------------------------------------------------- database ---
@@ -77,14 +79,31 @@ acct_status() {
     fi
 }
 
+# "pid seconds-running" of every session (SSH or Dropbear) of a user.
+acct_session_pids() {
+    local p
+    {
+        ps -o pid=,etimes=,comm= -u "$1" 2>/dev/null | awk -v re="$VPSP_SESSION_RE" '$3 ~ re { print $1, $2 }'
+        if declare -F tc_dropbear_pids > /dev/null; then
+            for p in $(tc_dropbear_pids "$1"); do ps -o pid=,etimes= -p "$p" 2>/dev/null; done
+        fi
+    } | awk '!seen[$1]++ { print $1, $2 }'
+}
+
 # Number of open sessions (SSH or Dropbear) for a user.
 acct_sessions() {
     local n
-    n=$(ps -o comm= -u "$1" 2>/dev/null | grep -cE "$VPSP_SESSION_RE")
+    n=$(acct_session_pids "$1" | grep -c .)
     echo "${n:-0}"
 }
 
-acct_kill_sessions() { pkill -KILL -u "$1" 2>/dev/null || true; }
+acct_kill_sessions() {
+    pkill -KILL -u "$1" 2>/dev/null
+    if declare -F tc_dropbear_pids > /dev/null; then
+        tc_dropbear_pids "$1" | xargs -r kill -KILL 2>/dev/null
+    fi
+    return 0
+}
 
 # Fails with a message unless USER is an existing panel account.
 _need_account() {
@@ -108,6 +127,7 @@ acct_create() {
         err "Setting the password failed."; return 1
     fi
     db_put "$user" "$exp" "$limit" "$(now_epoch)" "$kind"
+    if declare -F tc_new_account > /dev/null; then tc_new_account ssh "$user"; fi
     log_event "create $user kind=$kind expires=$(fmt_date "$exp") limit=$limit"
 }
 
@@ -116,6 +136,7 @@ acct_delete() {
     acct_kill_sessions "$1"
     userdel -f "$1" 2>/dev/null || { err "userdel failed for '$1'."; return 1; }
     db_del "$1"
+    if declare -F tc_forget > /dev/null; then tc_forget ssh "$1"; fi
     log_event "delete $1"
 }
 
@@ -131,6 +152,7 @@ acct_renew() {
     new=$(expiry_from_days "$days" "$base")
     chage -E "$(chage_date "$new")" "$user" || return 1
     db_put "$user" "$new" "$(db_field "$user" 3)" "$(db_field "$user" 4)" normal
+    if declare -F tc_on_renew > /dev/null; then tc_on_renew ssh "$user"; fi
     log_event "renew $user +${days}d expires=$(fmt_date "$new")"
 }
 
@@ -157,6 +179,11 @@ acct_lock() {
 
 acct_unlock() {
     _need_account "$1" || return 1
+    if declare -F tc_over > /dev/null && tc_flagged ssh "$1" && tc_over ssh "$1"; then
+        err "'$1' used its data quota ($(tc_usage_text ssh "$1"))."
+        info "Reset its data count or raise its quota in Traffic control; that unlocks it."
+        return 1
+    fi
     usermod -U "$1" || return 1
     log_event "unlock $1"
 }
@@ -226,9 +253,7 @@ acct_enforce() {
         (( n > limit )) || continue
         excess=$(( n - limit ))
         # Close the newest sessions first, keeping the ones already connected.
-        ps -o pid=,etimes=,comm= -u "$u" 2>/dev/null \
-            | awk -v re="$VPSP_SESSION_RE" '$3 ~ re' \
-            | sort -k2,2n | head -n "$excess" | awk '{print $1}' \
+        acct_session_pids "$u" | sort -k2,2n | head -n "$excess" | awk '{print $1}' \
             | xargs -r kill -KILL 2>/dev/null || true
         log_event "limit $u: closed $excess session(s) over limit $limit"
     done
@@ -295,8 +320,15 @@ acct_backup() {
     for u in $(db_users); do
         getent shadow "$u" | cut -d: -f1,2 >> "$tmp/shadow"
     done
+    # Data quota and speed limit ("name:quota_bytes:speed_kbps"); older
+    # versions ignore this file.
+    if declare -F tc_file > /dev/null && [[ -f $(tc_file ssh) ]]; then
+        cut -d: -f1,2,5 "$(tc_file ssh)" > "$tmp/traffic"
+    else
+        : > "$tmp/traffic"
+    fi
     printf 'vpspanel-backup 1\n' > "$tmp/VERSION"
-    (umask 077; tar -czf "$out" -C "$tmp" VERSION accounts.db shadow) || { rm -rf "$tmp"; return 1; }
+    (umask 077; tar -czf "$out" -C "$tmp" VERSION accounts.db shadow traffic) || { rm -rf "$tmp"; return 1; }
     rm -rf "$tmp"
     log_event "backup -> $out"
 }
@@ -306,6 +338,7 @@ acct_restore() {
     local in=$1 tmp line user exp limit created kind hash restored=0 skipped=0
     [[ -f $in ]] || { err "Backup file not found: $in"; return 1; }
     tmp=$(mktemp -d) || return 1
+    tar -xzf "$in" -C "$tmp" traffic 2>/dev/null || : > "$tmp/traffic"
     if ! tar -xzf "$in" -C "$tmp" VERSION accounts.db shadow 2>/dev/null \
        || ! grep -qx 'vpspanel-backup 1' "$tmp/VERSION"; then
         rm -rf "$tmp"; err "Not a valid vpspanel backup."; return 1
@@ -326,6 +359,7 @@ acct_restore() {
             skipped=$((skipped+1)); continue
         fi
         db_put "$user" "$exp" "$limit" "$created" "${kind:-normal}"
+        if declare -F tc_restore_limits > /dev/null; then tc_restore_limits "$user" "$tmp/traffic"; fi
         restored=$((restored+1))
     done < "$tmp/accounts.db"
     rm -rf "$tmp"

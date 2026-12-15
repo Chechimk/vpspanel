@@ -14,6 +14,13 @@ xt_traffic() {   # xt_traffic TAG [USER] - client JSON -> SOCKS 1089 -> fetch
     kill "$pid" 2> /dev/null; wait "$pid" 2> /dev/null
     return $r
 }
+# Checks that run enforce with a future VPSP_NOW must not race the guard,
+# which runs enforce with the real time every minute and would undo them.
+guard_pause() {
+    systemctl stop vpspanel-guard.timer
+    while [[ $(systemctl show -p ActiveState --value vpspanel-guard.service) == activating ]]; do sleep 1; done
+}
+guard_resume() { systemctl start vpspanel-guard.timer; }
 xt_add() {   # xt_add TAG kv... - add through the non-interactive API
     . /dev/stdin <<< "$LIB"
     xray_add_kv "tag=$1" addr=127.0.0.1 "${@:2}"
@@ -121,10 +128,12 @@ xray_tests() {
     check "invalid edit refused, inbound unchanged" bash -c "$LIB; xr_wizard_reset; xr_load_meta x-vless-raw-reality-vision; W_method=websocket; ! xr_commit x-vless-raw-reality-vision > /dev/null 2>&1 && [[ \$(xr_meta x-vless-raw-reality-vision method) == raw ]] && xt_traffic x-vless-raw-reality-vision"
     check "disable: inbound leaves the config, settings kept" bash -c "$LIB; xray_disable_inbound x-socks > /dev/null && ! jq -e '.inbounds[] | select(.tag==\"x-socks\")' \$XRAY_CONF > /dev/null && [[ \$(xr_meta x-socks enabled) == false ]]"
     check "users added while disabled work after enable" bash -c "$LIB; xray_user_add t_ray3 3 > /dev/null && xray_enable_inbound x-socks > /dev/null && xt_traffic x-socks t_ray3"
+    guard_pause
     check "expired user removed from every inbound type" bash -c "$LIB; VPSP_NOW=\$(( \$(date +%s) + 4 * 86400 )) xray_enforce;
         cut -d: -f1,3 \$XRAY_USERS; jq -c '[.inbounds[] | {tag, u: ((.settings.clients // .settings.users // .settings.accounts // []) | map(.email // .user))}]' \$XRAY_CONF;
         ! grep -q t_ray3 \$XRAY_CONF && grep -q t_ray2 \$XRAY_CONF"
     check "expired user cannot connect"         bash -c '! xt_traffic x-vless-ws-none t_ray3'
+    guard_resume
     bash -c "$LIB; xray_user_del t_ray3" > /dev/null 2>&1
     check "parallel changes do not undo each other (lock)" bash -c "$LIB; xray_user_add t_p1 5 > /dev/null & xray_user_add t_p2 5 > /dev/null & xray_enforce & xray_user_add t_p3 5 > /dev/null & wait
         for u in t_p1 t_p2 t_p3; do
@@ -150,6 +159,7 @@ xray_tests() {
         xray_save \"\$new\" > /dev/null && printf 'vpsp-vless-ws-8880 127.0.0.1\nvpsp-shadowsocks-tcp-8881 127.0.0.1\n' > \$XRAY_HOSTS &&
         xray_migrate && [[ \$(xr_meta vpsp-vless-ws-8880 method) == websocket && \$(xr_meta vpsp-shadowsocks-tcp-8881 ssm) == aes-128-gcm ]] &&
         xray_link t_ray vpsp-vless-ws-8880 | grep -q 'type=ws&path=%2Fold' && xt_traffic vpsp-vless-ws-8880 && xt_traffic vpsp-shadowsocks-tcp-8881 && xray_enforce && xt_traffic vpsp-vless-ws-8880"
+    traffic_xray_tests
     check "Xray uninstall"                      bash -c "$LIB; xray_uninstall"
     rm -f /root/xc.json
 }

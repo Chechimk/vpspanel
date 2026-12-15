@@ -17,7 +17,7 @@ dropbear_install() {
     has_systemd || { err "Dropbear management requires systemd."; return 1; }
     [[ -n $ports ]] || { err "No port given."; return 1; }
     for p in $ports; do valid_port "$p" || { err "Invalid port: $p"; return 1; }; done
-    run_step "apt install dropbear-bin" apt_install dropbear-bin || return 1
+    run_step "apt install dropbear-bin" apt_install dropbear-bin conntrack || return 1
     # The distribution's own dropbear service (if any) would fight over ports.
     systemctl disable --now dropbear > /dev/null 2>&1 || true
     mkdir -p /etc/dropbear "$VPSP_ETC"

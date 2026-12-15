@@ -18,10 +18,10 @@ static_tests() {
     section "Static checks"
     local f
     for f in "$ROOT"/bin/menu "$ROOT"/bin/vpspanel "$ROOT"/bin/vpspanel-dropbear "$ROOT"/lib/*.sh "$ROOT"/modules/*.sh \
-             "$ROOT"/install.sh "$ROOT"/quick-install.sh "$ROOT"/update.sh "$ROOT"/uninstall.sh "$ROOT"/tests/run.sh "$ROOT"/tests/xray.sh; do
+             "$ROOT"/install.sh "$ROOT"/quick-install.sh "$ROOT"/update.sh "$ROOT"/uninstall.sh "$ROOT"/tests/run.sh "$ROOT"/tests/xray.sh "$ROOT"/tests/traffic.sh; do
         check "bash -n ${f#"$ROOT"/}" bash -n "$f"
     done
-    for f in vpspanel-wsproxy vpspanel-authd vpspanel-checkuser; do
+    for f in vpspanel-wsproxy vpspanel-authd vpspanel-checkuser vpspanel-dropbear-log; do
         check "python3 compiles bin/$f" python3 -m py_compile "$ROOT/bin/$f"
     done
     if command -v shellcheck > /dev/null; then
@@ -33,7 +33,7 @@ static_tests() {
 
 missing_files() {
     local rc=0 f
-    for f in update.sh uninstall.sh bin/vpspanel bin/vpspanel-dropbear bin/vpspanel-wsproxy bin/vpspanel-authd bin/vpspanel-checkuser \
+    for f in update.sh uninstall.sh bin/vpspanel bin/vpspanel-dropbear bin/vpspanel-dropbear-log bin/vpspanel-wsproxy bin/vpspanel-authd bin/vpspanel-checkuser \
              systemd/vpspanel-guard.service systemd/vpspanel-guard.timer docs/ROADMAP.md; do
         [[ -e $ROOT/$f ]] || { echo "missing: $f"; rc=1; }
     done
@@ -138,7 +138,7 @@ navigation_tests() {
     check "edit user (password + limit)"      bash -c 'drive 1 4 t_menu NewPass77 3 k 0 x && vpspanel info t_menu | grep -q "Login limit: 3"'
     check "general password skips the prompt" bash -c 'drive 1 6 2 GenPass99 k 1 k 0 1 t_gen 5 1 k k 0 x && grep -q "general password" /tmp/vpsp-drive.out && id t_gen'
     vpspanel delete t_gen > /dev/null 2>&1
-    check "temporary-user option appears when enabled" bash -c 'drive 1 13 7 k 0 0 x && grep -q "CREATE TEMPORARY USER" /tmp/vpsp-drive.out && drive 1 14 7 k 0 0 x'
+    check "temporary-user option appears when enabled" bash -c 'drive 1 14 7 k 0 0 x && grep -q "CREATE TEMPORARY USER" /tmp/vpsp-drive.out && drive 1 15 7 k 0 0 x'
     check "user table lists accounts"         bash -c 'drive 1 7 k k 0 x && grep -qE "1\) .*t_menu" /tmp/vpsp-drive.out'
     check "every Extra tools screen opens"    bash -c 'drive 3 1 0 2 0 3 0 4 0 5 0 6 0 7 0 8 0 9 0 0 x && no_errors && grep -q "FAIL2BAN MANAGER" /tmp/vpsp-drive.out && grep -q "DDOS PROTECTION" /tmp/vpsp-drive.out && grep -q "TIME ZONE" /tmp/vpsp-drive.out'
     check "every protocol screen opens"       bash -c 'drive 2 1 0 2 0 3 0 4 0 5 0 7 0 8 0 9 0 10 0 11 0 13 0 14 0 0 x && no_errors && grep -q "OPENVPN MANAGER" /tmp/vpsp-drive.out && grep -q "DNSTT (SLOWDNS) MANAGER" /tmp/vpsp-drive.out && grep -q "CHECKUSER VERIFICATION" /tmp/vpsp-drive.out'
@@ -175,7 +175,7 @@ account_tests() {
     check "backup"                      bash -c 'vpspanel backup /root/vpsp-test-backup.tar.gz'
     check "delete-all"                  bash -c 'vpspanel delete-all | grep -q t_alice && ! id t_alice 2>/dev/null'
     check "restore recreates account"   bash -c 'vpspanel restore /root/vpsp-test-backup.tar.gz && id t_alice'
-    check "backup picked and deleted from the menu" bash -c 'vpspanel backup > /dev/null && n=$(ls /root/vpspanel-backups/*.tar.gz | wc -l) && drive 1 12 4 1 y k 0 0 x && [[ $(ls /root/vpspanel-backups/*.tar.gz | wc -l) -eq $((n - 1)) ]]'
+    check "backup picked and deleted from the menu" bash -c 'vpspanel backup > /dev/null && n=$(ls /root/vpspanel-backups/*.tar.gz | wc -l) && drive 1 13 4 1 y k 0 0 x && [[ $(ls /root/vpspanel-backups/*.tar.gz | wc -l) -eq $((n - 1)) ]]'
     check "automatic daily backup"      bash -c '. /opt/vpspanel/lib/common.sh; set_config AUTO_BACKUP 1 && vpspanel enforce && ls /root/vpspanel-backups/vpspanel-backup-auto-*.tar.gz && set_config AUTO_BACKUP 0'
     cat > /root/vpsp-admrufu.json <<JSON
 { "ssh": { "imp1": { "conecciones": 2, "expira": "$exp5", "pass": "abc" },
@@ -225,6 +225,8 @@ LIB="export VPSP_HOME=/opt/vpspanel; . /opt/vpspanel/lib/common.sh; . /opt/vpspa
 export LIB
 # shellcheck source=tests/xray.sh
 . "$ROOT/tests/xray.sh"
+# shellcheck source=tests/traffic.sh
+. "$ROOT/tests/traffic.sh"
 
 # http_probe PORT REQUEST EXPECT... - send REQUEST, assert every EXPECT is in the reply.
 http_probe() {
@@ -393,12 +395,19 @@ if [[ ${1:-} != static ]]; then
     [[ $(id -u) -eq 0 ]] || { echo "Run the full suite as root on a disposable machine." >&2; exit 1; }
     [[ -x /usr/local/bin/menu ]] || { echo "Install VPSPanel first: bash install.sh" >&2; exit 1; }
     for dep in sshpass openvpn netcat-openbsd; do dpkg -s "$dep" > /dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$dep" > /dev/null 2>&1; done
+    # Some systemd container images never start systemd-user-sessions, so the
+    # boot-time /run/nologin stays and PAM refuses every account's login.
+    if [[ -f /run/nologin ]]; then
+        echo "Note: /run/nologin is present (logins of panel accounts would be refused); starting systemd-user-sessions."
+        systemctl start systemd-user-sessions > /dev/null 2>&1 || rm -f /run/nologin
+    fi
     case ${1:-all} in
         nav)       navigation_tests ;;
         accounts)  account_tests ;;
+        traffic)   traffic_tests ;;
         protocols) tunnel_tests; ssh_like_protocols; udp_and_vpn_protocols ;;
         xray)      xray_tests ;;
-        *)         navigation_tests; account_tests; tunnel_tests; ssh_like_protocols; udp_and_vpn_protocols ;;
+        *)         navigation_tests; account_tests; traffic_tests; tunnel_tests; ssh_like_protocols; udp_and_vpn_protocols ;;
     esac
     vpspanel delete-all > /dev/null 2>&1
     rm -f /root/vpsp-test-backup.tar.gz

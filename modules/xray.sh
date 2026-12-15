@@ -12,7 +12,8 @@
 # Every unexpired user is a client of every enabled inbound; the client
 # entries are always rebuilt from users.db (xray_rebuild), so each protocol
 # gets the right credential shape. The UUID is the password for protocols
-# that use passwords.
+# that use passwords. Users over their data quota are left out, and the
+# statistics API and speed-limit outbounds are added (modules/traffic.sh).
 #
 # What can be combined comes from the compatibility table below, built from
 # the official documentation (xtls.github.io/en/config/transport.html) and
@@ -202,6 +203,7 @@ xray_uninstall() {
     systemctl disable --now vpspanel-xray > /dev/null 2>&1 || true
     rm -f "$XRAY_UNIT" "$XRAY_BIN"
     rm -rf "$XRAY_SHARE" "$XRAY_DIR" "$XRAY_LOGDIR"
+    if declare -F tc_file > /dev/null; then rm -f "$(tc_file xray)"; tc_apply; fi
     systemctl daemon-reload
     log_event "xray removed"
     ok "Xray and its users were removed."
@@ -234,6 +236,8 @@ xray_save() {
     mv -f "$tmp" "$XRAY_CONF"
     mkdir -p "$XRAY_LOGDIR" && chown -R "$VPSP_SVC_USER:$VPSP_SVC_USER" "$XRAY_LOGDIR" 2>/dev/null
     systemctl is-enabled --quiet vpspanel-xray 2>/dev/null || return 0
+    # A restart clears Xray's traffic counters: keep what they hold.
+    if declare -F tc_xray_collect > /dev/null; then tc_xray_collect; fi
     systemctl restart vpspanel-xray > /dev/null 2>&1
     for i in 1 2 3 4; do
         sleep 1
@@ -303,10 +307,12 @@ xr_password() {   # xr_password TAG UUID
 
 # Client entries for one inbound, as a JSON array (or object for socks/http).
 xr_clients_for() {   # xr_clients_for TAG
-    local tag=$1 proto flow ssm now name id exp created
+    local tag=$1 proto flow ssm now name id exp created blocked=' '
     proto=$(xr_meta "$tag" protocol); flow=$(xr_meta "$tag" flow); ssm=$(xr_meta "$tag" ssm); now=$(now_epoch)
+    declare -F tc_blocked_names > /dev/null && blocked=" $(tc_blocked_names xray | tr '\n' ' ') "
     while IFS=: read -r name id exp created; do
         [[ -n $name && $exp -gt $now ]] || continue
+        [[ $blocked == *" $name "* ]] && continue
         case $proto in
             vless)       jq -cn --arg e "$name" --arg id "$id" --arg f "$flow" '{id: $id, email: $e} + (if $f != "" then {flow: $f} else {} end)' ;;
             vmess)       jq -cn --arg e "$name" --arg id "$id" '{id: $id, email: $e}' ;;
@@ -342,6 +348,7 @@ xray_rebuild() {
     cfg=$(jq '([.inbounds[] | select(.protocol == "tunnel" or .protocol == "dokodemo-door") | .tag // empty]) as $tt |
         .routing.rules = ((if ($tt | length) > 0 then [{type: "field", ruleTag: "vpsp-tunnels", inboundTag: $tt, outboundTag: "direct"}] else [] end)
                           + [(.routing.rules // [])[] | select(.ruleTag != "vpsp-tunnels")])' <<< "$cfg") || return 1
+    if declare -F tc_xray_config > /dev/null; then cfg=$(tc_xray_config "$cfg") || return 1; fi
     printf '%s\n' "$cfg"
 }
 
@@ -525,7 +532,12 @@ _xray_user_add() {
     [[ $id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { err "Invalid UUID."; return 1; }
     exp=$(expiry_from_days "$days")
     echo "$name:$id:$exp:$(now_epoch)" >> "$XRAY_USERS"
-    if ! xray_apply_users; then sed -i "/^$name:/d" "$XRAY_USERS"; return 1; fi
+    if declare -F tc_new_account > /dev/null; then tc_new_account xray "$name"; fi
+    if ! xray_apply_users; then
+        sed -i "/^$name:/d" "$XRAY_USERS"
+        if declare -F tc_forget > /dev/null; then tc_forget xray "$name"; fi
+        return 1
+    fi
     log_event "xray user $name expires=$(fmt_date "$exp")"
     ok "User $name created, expires $(fmt_date "$exp")."
 }
@@ -535,6 +547,7 @@ _xray_user_del() {
     row=$(xray_user_get "$1") || { err "No user named $1."; return 1; }
     sed -i "/^$1:/d" "$XRAY_USERS"
     if ! xray_apply_users; then echo "$row" >> "$XRAY_USERS"; return 1; fi
+    if declare -F tc_forget > /dev/null; then tc_forget xray "$1"; fi
     log_event "xray user $1 deleted"
     ok "User $1 deleted."
 }
@@ -547,20 +560,25 @@ _xray_user_renew() {
     exp=$(expiry_from_days "$days")
     cp -p "$XRAY_USERS" "$XRAY_USERS.bak"
     awk -F: -v OFS=: -v u="$name" -v e="$exp" '$1 == u { $3 = e } 1' "$XRAY_USERS.bak" > "$XRAY_USERS" && chmod 600 "$XRAY_USERS"
+    if declare -F tc_on_renew > /dev/null; then tc_on_renew xray "$name"; fi
     if ! xray_apply_users; then mv -f "$XRAY_USERS.bak" "$XRAY_USERS"; return 1; fi
     rm -f "$XRAY_USERS.bak"
     log_event "xray user $name renewed until $(fmt_date "$exp")"
     ok "User $name renewed until $(fmt_date "$exp")."
 }
 
-# Remove expired users from the running configuration (called by the guard).
+# Every minute (guard): read the traffic counters, then remove expired users
+# and users over their data quota from the running configuration.
 _xray_enforce() {
     xray_installed && has_cmd jq || return 0
     local new
     xray_migrate
+    if declare -F tc_xray_collect > /dev/null; then tc_xray_collect; tc_locked _tc_xray_quota; fi
     new=$(xray_rebuild) || return 0
-    if [[ $(jq -S . <<< "$new") != $(jq -S . "$XRAY_CONF") ]]; then
-        xray_save "$new" && log_event "xray: expired users removed"
+    # Quoted: unquoted, the right side is a pattern and JSON brackets made
+    # every check "different", so Xray was restarted every minute.
+    if [[ $(jq -S . <<< "$new") != "$(jq -S . "$XRAY_CONF")" ]]; then
+        xray_save "$new" && log_event "xray: configuration updated (expired users, quotas, traffic settings)"
     fi
     return 0
 }
@@ -1173,7 +1191,7 @@ xray_menu() {
                    "VIEW FULL JSON CONFIGURATION|jq . $XRAY_CONF"
                    "EDIT FULL JSON CONFIGURATION (nano)|m_xray_edit"
                    -
-                   "TRAFFIC CONTROL|soon"
+                   "TRAFFIC CONTROL|>tc_menu xray"
                    -
                    "LOG ACCESS/ERROR $(xray_logsize)|tail -n 40 $XRAY_LOGDIR/error.log $XRAY_LOGDIR/access.log"
                    "LIVE LOG|follow_log tail -n 30 -f $XRAY_LOGDIR/access.log $XRAY_LOGDIR/error.log"
@@ -1200,6 +1218,9 @@ xray_user_table() {
         printf ' %3s- %sNAME:%s %-20s %sEXP:%s %-11s %sREMAIN:%s %s\n' "$n" "$C_GRN" "$C_WHT" "$name" "$C_GRN" "$C_WHT" \
             "$(date -d "@$exp" +%b%d/%y)" "$C_GRN" "$C_WHT" "$(days_left "$exp")"
         printf '      %sUUID:%s %s %s\n' "$C_GRN" "$C_RST" "$id" "$( (( exp > now )) && echo "${C_GRN}ACTIVE${C_RST}" || echo "${C_RED}EXPIRED${C_RST}")"
+        if declare -F tc_usage_text > /dev/null; then
+            printf '      %sDATA:%s %s%s\n' "$C_GRN" "$C_RST" "$(tc_usage_text xray "$name")" "$(tc_flagged xray "$name" && echo " ${C_RED}QUOTA USED${C_RST}")"
+        fi
     done < "$XRAY_USERS"
 }
 
@@ -1238,6 +1259,10 @@ m_xu_info()  {
     ui_kv "User:" "$n"
     ui_kv "UUID/password:" "$(cut -d: -f2 <<< "$row")"
     ui_kv "Expires:" "$(fmt_date "$(cut -d: -f3 <<< "$row")") ($(days_left "$(cut -d: -f3 <<< "$row")") day(s) left)"
+    if declare -F tc_usage_text > /dev/null; then
+        ui_kv "Data used:" "$(tc_usage_text xray "$n")"
+        ui_kv "Speed limit:" "$(fmt_speed "$(tc_get xray "$n" 5)")"
+    fi
     XRAY_QR=0 xray_links "$n"
     ui_line
     if confirm "Show QR codes?"; then apt_install qrencode > /dev/null && XRAY_QR=1 xray_links "$n"; fi
@@ -1256,7 +1281,9 @@ xray_users_menu() {
         "REMOVE USER|m_xu_del" \
         "RENEW USER|m_xu_renew" \
         "USER INFORMATION (LINKS, QR, JSON)|m_xu_info" \
-        "RESET TRAFFIC STATS|soon"
+        - \
+        "DATA USED, QUOTAS AND SPEED|>tc_menu xray" \
+        "RESET A USER'S DATA COUNT|m_tc_reset xray"
     do :; done
 }
 

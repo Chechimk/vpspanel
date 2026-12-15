@@ -40,8 +40,12 @@ SELECT_BY_NAME=0         # pick users by name instead of number
 SHOW_TEMP=0              # show "Create temporary user"
 LOCAL_TIME=1             # show dates in the server time zone (0 = UTC)
 AUTO_BACKUP=0            # daily automatic account backup
+TRAFFIC_ON=1             # count data used per account (iptables / Xray stats)
+DEFAULT_QUOTA_GB=0       # data quota for new accounts in GB (0 = unlimited)
+DEFAULT_SPEED_MBPS=0     # speed limit for new accounts in Mbit/s (0 = unlimited)
+RESET_ON_RENEW=1         # renewing an account starts its data count again
 
-readonly VPSP_CONF_KEYS="DEFAULT_LIMIT DEFAULT_DAYS AUTO_DELETE_DAYS BANNER_TEXT LIMIT_EXPIRED LIMIT_LOGINS PANEL_NAME DASH_COUNTERS DASH_SYSINFO DASH_DISKCPU DASH_RAM DASH_SWAP GEN_PASS_ON GEN_PASS SHOW_LIST_NEW SHOW_LIST_DEL SHOW_LIST_RENEW SHOW_LIST_EDIT SHOW_LIST_LOCK SELECT_BY_NAME SHOW_TEMP LOCAL_TIME AUTO_BACKUP"
+readonly VPSP_CONF_KEYS="DEFAULT_LIMIT DEFAULT_DAYS AUTO_DELETE_DAYS BANNER_TEXT LIMIT_EXPIRED LIMIT_LOGINS PANEL_NAME DASH_COUNTERS DASH_SYSINFO DASH_DISKCPU DASH_RAM DASH_SWAP GEN_PASS_ON GEN_PASS SHOW_LIST_NEW SHOW_LIST_DEL SHOW_LIST_RENEW SHOW_LIST_EDIT SHOW_LIST_LOCK SELECT_BY_NAME SHOW_TEMP LOCAL_TIME AUTO_BACKUP TRAFFIC_ON DEFAULT_QUOTA_GB DEFAULT_SPEED_MBPS RESET_ON_RENEW"
 
 # Parse panel.conf without executing it.
 load_config() {
@@ -267,6 +271,27 @@ days_left() {
     (( diff <= 0 )) && { echo 0; return; }
     echo $(( (diff + 86399) / 86400 ))
 }
+
+# fmt_bytes N - "1.23 GB" (binary units, as phone apps show them).
+fmt_bytes() {
+    awk -v b="${1:-0}" 'BEGIN { split("B KB MB GB TB", u, " "); i = 1
+        while (b >= 1024 && i < 5) { b /= 1024; i++ }
+        if (i == 1) printf "%d B", b; else printf "%.2f %s", b, u[i] }'
+}
+
+# gb_to_bytes "1.5" - bytes as an integer; fails unless 0-1048576 GB.
+gb_to_bytes() {
+    [[ $1 =~ ^[0-9]{1,7}(\.[0-9]{1,3})?$ ]] || return 1
+    awk -v g="$1" 'BEGIN { if (g > 1048576) exit 1; printf "%.0f\n", g * 1073741824 }'
+}
+bytes_to_gb() { awk -v b="${1:-0}" 'BEGIN { s = sprintf("%.3f", b / 1073741824); sub(/\.?0+$/, "", s); print s }'; }
+
+# mbps_to_kbps "2.5" - 2500; fails unless 0-100000 Mbit/s.
+mbps_to_kbps() {
+    [[ $1 =~ ^[0-9]{1,6}(\.[0-9]{1,3})?$ ]] || return 1
+    awk -v m="$1" 'BEGIN { if (m > 100000) exit 1; printf "%d\n", m * 1000 }'
+}
+fmt_speed() { if (( ${1:-0} == 0 )); then printf 'unlimited'; else awk -v k="$1" 'BEGIN { s = sprintf("%.3f", k / 1000); sub(/\.?0+$/, "", s); printf "%s Mbit/s", s }'; fi; }
 
 # Date given to `chage -E`: the day after expiry, so the OS never locks an
 # account earlier than the panel does. The guard service enforces the exact time.

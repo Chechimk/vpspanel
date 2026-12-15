@@ -182,6 +182,8 @@ account_summary() {
     if [[ $(db_field "$user" 5) == trial ]]; then ui_kv "Deleted at:" "$(fmt_date "$exp")"
     else ui_kv "Expires in:" "$(days_left "$exp") DAYS ($(fmt_date "$exp"))"; fi
     ui_kv "Connections:" "$( [[ $(db_field "$user" 3) == 0 ]] && echo unlimited || db_field "$user" 3)"
+    (( $(tc_get ssh "$user" 2) > 0 )) && ui_kv "Data quota:" "$(fmt_bytes "$(tc_get ssh "$user" 2)")"
+    (( $(tc_get ssh "$user" 5) > 0 )) && ui_kv "Speed limit:" "$(fmt_speed "$(tc_get ssh "$user" 5)")"
     ui_thin
     ui_kv "SSH ports:" "$(ssh_ports)"
     dropbear_installed && ui_kv "Dropbear:" "$(dropbear_ports | paste -sd' ' -)"
@@ -441,7 +443,8 @@ ssh_accounts_menu() {
         [[ $SHOW_TEMP == 1 ]] && items+=("CREATE TEMPORARY USER|a_trial")
         items+=("REMOVE USER|a_delete" "RENEW USER|a_renew" "EDIT USER|a_edit" "LOCK/UNLOCK USER|a_lock" -
                 "GENERAL PASSWORD|>genpass_menu" -
-                "DETAILS OF ALL USERS|a_details" "ONLINE USERS MONITOR|>a_monitor" "ACCOUNT LIMITER|>limiter_menu" -
+                "DETAILS OF ALL USERS|a_details" "ONLINE USERS MONITOR|>a_monitor" "ACCOUNT LIMITER|>limiter_menu"
+                "TRAFFIC CONTROL (DATA, QUOTAS, SPEED)|>tc_menu ssh" -
                 "DELETE EXPIRED USERS|a_purge" "DELETE ALL USERS|a_delete_all" -
                 "USER BACKUPS|>backup_menu" -
                 "ACCOUNT MANAGER SETTINGS|>acctcfg_menu"

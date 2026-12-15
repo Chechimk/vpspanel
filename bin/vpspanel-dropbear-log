@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Reads Dropbear's log on standard input and passes every line on to
+standard output unchanged (so it still reaches the journal).
+
+Dropbear serves tunnels from root processes, so the system cannot tell which
+account a Dropbear connection belongs to. For every successful login this
+program:
+  * writes RUN_DIR/<pid> containing the account name: the panel uses it to
+    count, limit and close Dropbear sessions;
+  * marks the client's connection with the account's UID (bits 16-30) and the
+    Dropbear flag 0x8000, so the panel's traffic rules can count it
+    (`conntrack -U`, package "conntrack").
+It never stops before Dropbear does: errors are reported and ignored.
+"""
+import os
+import pwd
+import re
+import subprocess
+import sys
+
+RUN_DIR = os.environ.get("VPSP_DB_RUN", "/run/vpspanel/dropbear")
+FLAG, MASKF = 0x8000, 0x7FFF8000
+AUTH = re.compile(r"^\[(\d+)\] .*?(?:Password|Pubkey) auth succeeded for '([^']+)'.*? from (\S+)\s*$")
+EXIT = re.compile(r"^\[(\d+)\] .*? Exit")
+warned = False
+
+
+def say(text):
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()
+
+
+def split_addr(addr):
+    """'1.2.3.4:5678', '[::1]:5678' or '::1:5678' -> (host, port)."""
+    addr = addr.strip("<>")
+    host, _, port = addr.rpartition(":")
+    return host.strip("[]"), port
+
+
+def mark(user, addr):
+    global warned
+    try:
+        uid = pwd.getpwnam(user).pw_uid
+    except KeyError:
+        return
+    if not 0 < uid < 32768:
+        return
+    host, port = split_addr(addr)
+    if not host or not port.isdigit():
+        return
+    family = "ipv6" if ":" in host else "ipv4"
+    cmd = ["conntrack", "-U", "-f", family, "-p", "tcp", "-s", host, "--sport", port,
+           "--mark", "%d/%d" % ((uid << 16) | FLAG, MASKF)]
+    try:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+    except FileNotFoundError:
+        if not warned:
+            say("vpspanel: install the 'conntrack' package to count Dropbear traffic")
+            warned = True
+    except Exception as exc:  # noqa: BLE001 - logging must go on
+        say("vpspanel: marking failed: %s" % exc)
+
+
+def handle(line):
+    m = AUTH.match(line)
+    if m:
+        pid, user, addr = m.groups()
+        try:
+            with open(os.path.join(RUN_DIR, pid), "w", encoding="utf-8") as fh:
+                fh.write(user + "\n")
+        except OSError as exc:
+            say("vpspanel: cannot record session %s: %s" % (pid, exc))
+        mark(user, addr)
+        return
+    m = EXIT.match(line)
+    if m:
+        try:
+            os.unlink(os.path.join(RUN_DIR, m.group(1)))
+        except OSError:
+            pass
+
+
+def main():
+    try:
+        os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+        for name in os.listdir(RUN_DIR):    # sessions of an earlier Dropbear run
+            os.unlink(os.path.join(RUN_DIR, name))
+    except OSError as exc:
+        say("vpspanel: %s" % exc)
+    while True:
+        raw = sys.stdin.buffer.readline()
+        if not raw:
+            break
+        line = raw.decode("utf-8", "replace").rstrip("\n")
+        say(line)
+        try:
+            handle(line)
+        except Exception as exc:  # noqa: BLE001
+            say("vpspanel: %s" % exc)
+
+
+if __name__ == "__main__":
+    main()

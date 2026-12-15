@@ -49,7 +49,7 @@ printf '\n%s  VPSPanel %s%s on %s\n\n' "$grn" "$MODE" "$rst" "$PRETTY_NAME"
 
 # ------------------------------------------------------ dependencies ---
 step "Installing required packages"
-pkgs=(curl jq iproute2 procps psmisc openssl ca-certificates python3 unzip passwd iptables nano tzdata)
+pkgs=(curl jq iproute2 procps psmisc openssl ca-certificates python3 unzip passwd iptables conntrack nano tzdata)
 missing=()
 for p in "${pkgs[@]}"; do
     dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'ok installed' || missing+=("$p")

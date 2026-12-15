@@ -72,7 +72,7 @@ Observation marks for the ADMRufu column follow the structure document:
 | Xray transports | 🔬 TCP (+HTTP camouflage), gRPC, WebSocket, XHTTP; TLS on/off | WS, WS+TLS, TCP+TLS | gRPC and XHTTP, TLS on/off for each | P1 | Done (plus HTTPUpgrade, mKCP, XHTTP over HTTP/3, Vision, VLESS Encryption; see XRAY-COMPATIBILITY.md) |
 | Xray REALITY | 🔬 not offered | — | REALITY with generated keys, short IDs, SpiderX (beyond ADMRufu) | P1 | Done |
 | Xray users | 🔬 per inbound, expiry, link + client JSON, reset stats | all inbounds, expiry, links | Client JSON; QR | P1 | Done |
-| Xray traffic stats | 🔬 timer every 30 s | — | Stats API + per-user totals | P2 | Coming Soon |
+| Xray traffic stats | 🔬 timer every 30 s | — | Stats API + per-user totals | P2 | Implemented (quotas and speed limits too) |
 | Xray view/edit JSON, logs | 🔬 | — | Add | P1 | Done |
 | WireGuard | 🔬 port, edit, NAT fix, clients with QR | port, edit, clients with QR, NAT re-detect | — | — | Same |
 
