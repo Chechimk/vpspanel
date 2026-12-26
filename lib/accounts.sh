@@ -330,10 +330,11 @@ acct_backup() {
     for u in $(db_users); do
         getent shadow "$u" | cut -d: -f1,2 >> "$tmp/shadow"
     done
-    # Data quota and speed limit ("name:quota_bytes:speed_kbps"); older
-    # versions ignore this file.
+    # Data quota and speed limit ("name:quota_bytes:speed:K", speed in KB/s;
+    # backups from before 0.6.0 have no ":K" and kbit/s); older versions
+    # ignore this file.
     if declare -F tc_file > /dev/null && [[ -f $(tc_file ssh) ]]; then
-        cut -d: -f1,2,5 "$(tc_file ssh)" > "$tmp/traffic"
+        awk -F: '{ print $1 ":" $2 ":" $5 ":K" }' "$(tc_file ssh)" > "$tmp/traffic"
     else
         : > "$tmp/traffic"
     fi

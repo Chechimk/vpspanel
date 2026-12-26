@@ -449,6 +449,7 @@ ssh_accounts_menu() {
                 "USER BACKUPS|>backup_menu" -
                 "ACCOUNT MANAGER SETTINGS|>acctcfg_menu"
                 "SSH KEY LOGIN (OPTIONAL)|>key_menu"
+                "DATA USAGE REPORT (1HR, 12HR, TODAY, WEEK)|m_tc_report ssh"
                 "@SWITCH TO HWID/TOKEN MODE|soon")
         menu_show "SSH USER ADMINISTRATION" - "${items[@]}" || return 0
     done

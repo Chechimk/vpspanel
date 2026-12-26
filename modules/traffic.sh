@@ -17,16 +17,24 @@
 # guard reads their counters every minute and adds the difference to the
 # database. Xray users are counted by Xray's statistics API (tc_xray_collect).
 #
-# Speed limits drop what goes over the rate (iptables hashlimit) in each
-# direction. Xray users with a limit leave Xray through their own outbound,
+# Speed limits (KB/s, 1 KB = 1024 bytes) drop what goes over the rate
+# (iptables hashlimit) in each direction. Xray users with a limit leave Xray through their own outbound,
 # whose connections carry a mark the same rules match.
 #
 # Database ($TC_DIR/ssh.db and xray.db), one line per account:
-#   name:quota_bytes:up:down:speed_kbps:flag:raw_up:raw_down:since:id
+#   name:quota_bytes:up:down:speed:flag:raw_up:raw_down:since:id
+#     speed  KB/s; versions before 0.6.0 saved kbit/s (converted once,
+#            _tc_speed_migrate)
 #     flag   Q = the panel locked (SSH) or disabled (Xray) it for its quota
 #     raw_*  kernel counter values at the last reading (SSH)
 #     since  when the count was last started
 #     id     mark number of an Xray user with a speed limit
+#
+# History ($TC_DIR/ssh.hist and xray.hist), for the usage report: one line
+# "time name up down" per reading in which an account used data. Readings of
+# the last 13 hours stay one per minute (exact 1-hour and 12-hour totals);
+# older ones are summed into 15-minute blocks, which every time zone's
+# midnight falls on, and kept 8 days (_tc_hist_compact).
 
 TC_DIR="$VPSP_ETC/traffic"
 TC_OUT=VPSPANEL-TC-OUT
@@ -38,6 +46,19 @@ TC_XID_MIN=30000         # mark numbers of Xray users: 30000-32767
 VPSP_DB_RUN=${VPSP_DB_RUN:-/run/vpspanel/dropbear}
 
 tc_file() { printf '%s/%s.db' "$TC_DIR" "$1"; }
+tc_hist() { printf '%s/%s.hist' "$TC_DIR" "$1"; }
+
+# Speeds saved in kbit/s (before 0.6.0) become KB/s, the rate the kernel was
+# already given for them (so the rules stay the same).
+_tc_speed_migrate() {
+    local f tmp
+    for f in "$(tc_file ssh)" "$(tc_file xray)"; do
+        [[ -s $f ]] || continue
+        tmp=$(mktemp "$f.XXXXXX") || return 1
+        awk -F: -v OFS=: '$5 > 0 { $5 = int($5 * 125 / 1024); if ($5 < 1) $5 = 1 } 1' "$f" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$f"
+    done
+    : > "$TC_DIR/.speed-kbs"
+}
 
 # tc_locked CMD... - run CMD holding the traffic lock. The _tc_* functions
 # expect the lock to be held; never take it twice in one call chain.
@@ -46,6 +67,7 @@ tc_locked() {
     mkdir -p "$TC_DIR" 2>/dev/null && chmod 700 "$TC_DIR" 2>/dev/null
     exec {fd}>>"$TC_DIR/.lock" || { "$@"; return; }
     if ! flock -w 60 "$fd"; then exec {fd}>&-; err "Traffic data is busy; try again."; return 1; fi
+    [[ -f $TC_DIR/.speed-kbs ]] || _tc_speed_migrate
     "$@"; r=$?
     exec {fd}>&-
     return $r
@@ -72,7 +94,12 @@ _tc_put() {
     chmod 600 "$tmp"; mv -f "$tmp" "$f"
 }
 _tc_del() {
-    local f tmp; f=$(tc_file "$1")
+    local f tmp
+    f=$(tc_hist "$1")
+    if [[ -f $f ]] && tmp=$(mktemp "$f.XXXXXX"); then
+        awk -v u="$2" '$2 != u' "$f" > "$tmp"; chmod 600 "$tmp"; mv -f "$tmp" "$f"
+    fi
+    f=$(tc_file "$1")
     [[ -f $f ]] || return 0
     tmp=$(mktemp "$f.XXXXXX") || return 1
     awk -F: -v u="$2" '$1 != u' "$f" > "$tmp"
@@ -98,7 +125,7 @@ tc_blocked_names() { [[ ${TRAFFIC_ON:-1} == 1 ]] || return 0; awk -F: '$6 == "Q"
 tc_new_account() {
     local kind=$1 name=$2 q=0 s=0
     q=$(gb_to_bytes "${DEFAULT_QUOTA_GB:-0}") || q=0
-    s=$(mbps_to_kbps "${DEFAULT_SPEED_MBPS:-0}") || s=0
+    s=$(default_speed)
     tc_locked _tc_new "$kind" "$name" "$q" "$s"
 }
 _tc_new() {
@@ -109,11 +136,13 @@ _tc_new() {
 tc_forget() { tc_locked _tc_del "$@"; }
 
 # tc_restore_limits USER FILE - quota and speed of USER from a backup's
-# "name:quota_bytes:speed_kbps" list; the count starts from zero.
+# "name:quota_bytes:speed:K" list (no ":K": a backup from before 0.6.0, speed
+# in kbit/s); the count starts from zero.
 tc_restore_limits() {
-    local q s
-    IFS=: read -r _ q s < <(awk -F: -v u="$1" '$1 == u { print; exit }' "$2" 2>/dev/null) || return 0
+    local q s unit
+    IFS=: read -r _ q s unit < <(awk -F: -v u="$1" '$1 == u { print; exit }' "$2" 2>/dev/null) || return 0
     [[ $q =~ ^[0-9]+$ && $s =~ ^[0-9]+$ ]] || return 0
+    [[ $unit == K ]] || s=$(kbit_to_kbs "$s")
     tc_locked _tc_put ssh "$1:$q:0:0:$s:-:0:0:$(now_epoch):0"
 }
 
@@ -154,8 +183,14 @@ tc_rules() {
         # Xray users with a speed limit (and a mark number).
         [[ -f $db_xray ]] && declare -F xray_installed > /dev/null && xray_installed && awk -F: '$5 > 0 && $10 > 0 && $6 != "Q" { print "X", $1, $5, $10 }' "$db_xray"
     } | awk -v out="$TC_OUT" -v in_="$TC_IN" -v mask="$TC_MASK" -v maskf="$TC_MASKF" '
-        function hl(kb, name,   r) { r = int(kb * 125 / 1024); if (r < 1) r = 1
-            return sprintf("-m hashlimit --hashlimit-above %dkb/s --hashlimit-burst %dkb --hashlimit-name %s", r, (r < 64 ? 64 : r), name) }
+        # hl KB DIR ID - drop what goes over KB/s. No --hashlimit-burst: in
+        # byte mode it counts extra whole seconds at full speed, so each user
+        # starts with one second of the rate, the least the kernel allows,
+        # and speed tests read the limit. The rate is part of the name: the
+        # kernel keeps the first settings of a table while its name is in use,
+        # so a changed limit needs a new name (at most 15 characters).
+        function hl(kb, dir, id,   r) { r = int(kb); if (r < 1) r = 1
+            return sprintf("-m hashlimit --hashlimit-above %dkb/s --hashlimit-name vp%s%x_%x", r, dir, id, r) }
         $1 == "A" { acct[++n] = $2; next }
         $1 == "P" { uid[$2] = $3; next }
         $1 == "S" { spd[$2] = $3; next }
@@ -166,22 +201,22 @@ tc_rules() {
                 id = uid[u] + 0; if (id <= 0 || id >= 32768) continue
                 m = sprintf("0x%x", id * 65536); mf = sprintf("0x%x", id * 65536 + 32768); kb = spd[u] + 0
                 # OpenSSH: connections opened by the account (upload), replies (download).
-                if (kb > 0) printf "-A %s -m owner --uid-owner %d %s -j DROP\n", out, id, hl(kb, "vpsp-u" id)
+                if (kb > 0) printf "-A %s -m owner --uid-owner %d %s -j DROP\n", out, id, hl(kb, "u", id)
                 printf "-A %s -m owner --uid-owner %d -m comment --comment \"vpsp/up/%s\" -j CONNMARK --set-xmark %s/%s\n", out, id, u, m, maskf
-                if (kb > 0) printf "-A %s -m connmark --mark %s/%s -m conntrack --ctdir REPLY %s -j DROP\n", in_, m, maskf, hl(kb, "vpsp-d" id)
+                if (kb > 0) printf "-A %s -m connmark --mark %s/%s -m conntrack --ctdir REPLY %s -j DROP\n", in_, m, maskf, hl(kb, "d", id)
                 printf "-A %s -m connmark --mark %s/%s -m conntrack --ctdir REPLY -m comment --comment \"vpsp/dn/%s\" -j RETURN\n", in_, m, maskf, u
                 # Dropbear: the client connection (sent by the client = upload).
-                if (kb > 0) printf "-A %s -m connmark --mark %s/%s -m conntrack --ctdir ORIGINAL %s -j DROP\n", in_, mf, maskf, hl(kb, "vpsp-U" id)
+                if (kb > 0) printf "-A %s -m connmark --mark %s/%s -m conntrack --ctdir ORIGINAL %s -j DROP\n", in_, mf, maskf, hl(kb, "U", id)
                 printf "-A %s -m connmark --mark %s/%s -m conntrack --ctdir ORIGINAL -m comment --comment \"vpsp/up/%s\" -j RETURN\n", in_, mf, maskf, u
-                if (kb > 0) printf "-A %s -m connmark --mark %s/%s -m conntrack --ctdir REPLY %s -j DROP\n", out, mf, maskf, hl(kb, "vpsp-D" id)
+                if (kb > 0) printf "-A %s -m connmark --mark %s/%s -m conntrack --ctdir REPLY %s -j DROP\n", out, mf, maskf, hl(kb, "D", id)
                 printf "-A %s -m connmark --mark %s/%s -m conntrack --ctdir REPLY -m comment --comment \"vpsp/dn/%s\" -j RETURN\n", out, mf, maskf, u
             }
             # Xray users with a speed limit: Xray marks their connections.
             for (i = 1; i <= nx; i++) {
                 m = sprintf("0x%x", xi[i] * 65536)
-                printf "-A %s -m mark --mark %s/%s %s -j DROP\n", out, m, mask, hl(xs[i], "vpsp-xu" xi[i])
+                printf "-A %s -m mark --mark %s/%s %s -j DROP\n", out, m, mask, hl(xs[i], "xu", xi[i])
                 printf "-A %s -m mark --mark %s/%s -j CONNMARK --save-mark --nfmask %s --ctmask %s\n", out, m, mask, mask, mask
-                printf "-A %s -m connmark --mark %s/%s -m conntrack --ctdir REPLY %s -j DROP\n", in_, m, maskf, hl(xs[i], "vpsp-xd" xi[i])
+                printf "-A %s -m connmark --mark %s/%s -m conntrack --ctdir REPLY %s -j DROP\n", in_, m, maskf, hl(xs[i], "xd", xi[i])
             }
         }'
     echo COMMIT
@@ -206,16 +241,22 @@ _tc_ssh_merge() {
     now=$(now_epoch)
     cnt=$(tc_ssh_counters)
     tmp=$(mktemp "$f.XXXXXX") || return 1
-    { printf '%s\n' "$cnt" | sed '/^$/d; s/^/C /'; db_users | sed 's/^/A /'; sed 's/^/D /' "$f"; } | awk -v now="$now" '
+    _tc_hist_touch ssh
+    { printf '%s\n' "$cnt" | sed '/^$/d; s/^/C /'; db_users | sed 's/^/A /'; sed 's/^/D /' "$f"; } | awk -v now="$now" -v hist="$(tc_hist ssh)" '
         $1 == "C" { cu[$2] = $3; cd[$2] = $4; next }
         $1 == "A" { acct[$2] = 1; next }
         { sub(/^D /, ""); split($0, r, ":"); if (!(r[1] in acct)) next
           for (i = 1; i <= 10; i++) if (r[i] == "") r[i] = (i == 6 ? "-" : (i == 9 ? now : 0))
-          row[r[1]] = 1; line[r[1]] = r[1]
+          row[r[1]] = 1
           u = cu[r[1]] + 0; d = cd[r[1]] + 0
-          r[3] += (u >= r[7] ? u - r[7] : u); r[4] += (d >= r[8] ? d - r[8] : d)
+          du = (u >= r[7] ? u - r[7] : u); dd = (d >= r[8] ? d - r[8] : d)
+          r[3] += du; r[4] += dd
+          if (du + dd > 0) printf "%s %s %.0f %.0f\n", now, r[1], du, dd >> hist
           printf "%s:%.0f:%.0f:%.0f:%s:%s:%.0f:%.0f:%s:%s\n", r[1], r[2], r[3], r[4], r[5], r[6], u, d, r[9], r[10] }
-        END { for (a in acct) if (!(a in row)) printf "%s:0:%.0f:%.0f:0:-:%.0f:%.0f:%s:0\n", a, cu[a], cd[a], cu[a], cd[a], now }' \
+        END { for (a in acct) if (!(a in row)) {
+                  printf "%s:0:%.0f:%.0f:0:-:%.0f:%.0f:%s:0\n", a, cu[a], cd[a], cu[a], cd[a], now
+                  if (cu[a] + cd[a] > 0) printf "%s %s %.0f %.0f\n", now, a, cu[a], cd[a] >> hist }
+              close(hist) }' \
         | sort -t: -k1,1 > "$tmp"
     chmod 600 "$tmp"; mv -f "$tmp" "$f"
 }
@@ -265,14 +306,17 @@ _tc_apply() {
     done
     if [[ -n $rebuild ]]; then
         _tc_ssh_merge
+        local failed=0
         for t in $fams; do
             if printf '%s\n' "$want" | "$t-restore" -w --noflush; then
                 (umask 077; printf '%s\n' "$want" > "$TC_DIR/.applied-$t")
             else
-                rm -f "$TC_DIR/.applied-$t"; warn "$t: the traffic rules could not be installed."
+                failed=1; rm -f "$TC_DIR/.applied-$t"; warn "$t: the traffic rules could not be installed."
             fi
         done
-        _tc_ssh_zero_raw
+        # New rules count from zero. A refused set keeps the old rules and
+        # their counters, which must not be counted a second time.
+        (( failed )) || _tc_ssh_zero_raw
     fi
     for t in $fams; do _tc_jumps_ensure "$t"; done
     return 0
@@ -330,6 +374,9 @@ _tc_enforce() {
         done
         return 0
     fi
+    if [[ -z $(find "$TC_DIR/.hist-compacted" -mmin -60 2>/dev/null) ]]; then
+        _tc_hist_compact ssh; _tc_hist_compact xray; : > "$TC_DIR/.hist-compacted"
+    fi
     [[ -n $(tc_families) ]] || return 0
     _tc_ssh_merge
     _tc_apply
@@ -375,14 +422,19 @@ _tc_xray_add() {
     local f tmp now; f=$(tc_file xray); now=$(now_epoch)
     mkdir -p "$TC_DIR"; [[ -f $f ]] || : > "$f"
     tmp=$(mktemp "$f.XXXXXX") || return 1
-    { printf '%s\n' "$1" | sed '/^$/d; s/^/C /'; cut -d: -f1 "$XRAY_USERS" 2>/dev/null | sed '/^$/d; s/^/A /'; sed 's/^/D /' "$f"; } | awk -v now="$now" '
+    _tc_hist_touch xray
+    { printf '%s\n' "$1" | sed '/^$/d; s/^/C /'; cut -d: -f1 "$XRAY_USERS" 2>/dev/null | sed '/^$/d; s/^/A /'; sed 's/^/D /' "$f"; } | awk -v now="$now" -v hist="$(tc_hist xray)" '
         $1 == "C" { cu[$2] = $3; cd[$2] = $4; next }
         $1 == "A" { acct[$2] = 1; next }
         { sub(/^D /, ""); split($0, r, ":"); if (!(r[1] in acct)) next
           for (i = 1; i <= 10; i++) if (r[i] == "") r[i] = (i == 6 ? "-" : (i == 9 ? now : 0))
           row[r[1]] = 1
+          if (cu[r[1]] + cd[r[1]] > 0) printf "%s %s %.0f %.0f\n", now, r[1], cu[r[1]], cd[r[1]] >> hist
           printf "%s:%.0f:%.0f:%.0f:%s:%s:0:0:%s:%s\n", r[1], r[2], r[3] + cu[r[1]], r[4] + cd[r[1]], r[5], r[6], r[9], r[10] }
-        END { for (a in acct) if (!(a in row)) printf "%s:0:%.0f:%.0f:0:-:0:0:%s:0\n", a, cu[a], cd[a], now }' \
+        END { for (a in acct) if (!(a in row)) {
+                  printf "%s:0:%.0f:%.0f:0:-:0:0:%s:0\n", a, cu[a], cd[a], now
+                  if (cu[a] + cd[a] > 0) printf "%s %s %.0f %.0f\n", now, a, cu[a], cd[a] >> hist }
+              close(hist) }' \
         | sort -t: -k1,1 > "$tmp"
     chmod 600 "$tmp"; mv -f "$tmp" "$f"
 }
@@ -455,12 +507,11 @@ tc_set_quota() {
     _tc_after "$1"
 }
 
-# tc_set_speed KIND NAME MBPS
+# tc_set_speed KIND NAME KBS - KB/s, each direction (0 = unlimited).
 tc_set_speed() {
     local k
     tc_known "$1" "$2" || return 1
-    k=$(mbps_to_kbps "$3") || { err "Enter the speed in Mbit/s, e.g. 10 or 1.5 (0 = unlimited)."; return 1; }
-    (( k == 0 || k >= 64 )) || { err "The lowest speed limit is 0.064 Mbit/s (64 kbit/s)."; return 1; }
+    k=$(speed_value "$3") || { err "Enter the speed in KB/s: 0 (unlimited) or $SPEED_MIN-$SPEED_MAX, e.g. 512."; return 1; }
     tc_locked _tc_set_speed "$1" "$2" "$k" || return 1
     log_event "traffic: $1 $2 speed $(fmt_speed "$k")"
     _tc_after "$1"
@@ -522,10 +573,95 @@ tc_usage_text() {
     else printf '%s (no quota)' "$(fmt_bytes "$used")"; fi
 }
 
+# --------------------------------------------------------- usage history ---
+_tc_hist_touch() { local h; h=$(tc_hist "$1"); [[ -f $h ]] || (umask 077; : > "$h"); }
+
+# _tc_hist_compact KIND - readings older than 13 hours into 15-minute
+# blocks; nothing older than 8 days is kept.
+_tc_hist_compact() {
+    local f tmp; f=$(tc_hist "$1")
+    [[ -s $f ]] || return 0
+    tmp=$(mktemp "$f.XXXXXX") || return 1
+    awk -v now="$(now_epoch)" '
+        $1 < now - 8 * 86400 { next }
+        $1 < now - 13 * 3600 { k = ($1 - $1 % 900) " " $2; u[k] += $3; d[k] += $4; next }
+        { print }
+        END { for (k in u) printf "%s %.0f %.0f\n", k, u[k], d[k] }' "$f" > "$tmp"
+    chmod 600 "$tmp"; mv -f "$tmp" "$f"
+}
+
+# tc_day_start N - when the day N days ago began, on the server clock (UTC
+# with LOCAL_TIME=0). Counted from noon, so summer time cannot skip a day.
+tc_day_start() {
+    local -a tz=()
+    [[ ${LOCAL_TIME:-1} == 1 ]] || tz=(env TZ=UTC)
+    local noon
+    noon=$("${tz[@]}" date -d "$("${tz[@]}" date -d "@$(now_epoch)" +%F) 12:00" +%s) || return 1
+    "${tz[@]}" date -d "$("${tz[@]}" date -d "@$(( noon - $1 * 86400 ))" +%F)" +%s
+}
+
+# tc_windows KIND - "name last_hour last_12_hours today yesterday last_7_days"
+# (bytes, upload + download) for every account, then "#since TIME" (the
+# oldest reading kept, empty if none).
+tc_windows() {
+    local kind=$1 names now t0 y0
+    now=$(now_epoch)
+    t0=$(tc_day_start 0) || t0=$(( now - now % 86400 ))
+    y0=$(tc_day_start 1) || y0=$(( t0 - 86400 ))
+    if [[ $kind == ssh ]]; then names=$(db_users); else names=$(cut -d: -f1 "$XRAY_USERS" 2>/dev/null); fi
+    { printf '%s\n' "$names" | sed '/^$/d; s/^/A /'; sed 's/^/H /' "$(tc_hist "$kind")" 2>/dev/null; } \
+        | awk -v now="$now" -v t0="$t0" -v y0="$y0" '
+        $1 == "A" { o[++n] = $2; next }
+        { t = $2; a = $3; b = $4 + $5
+          if (first == "" || t < first) first = t
+          if (t > now - 3600) h1[a] += b
+          if (t > now - 43200) h12[a] += b
+          if (t >= t0) td[a] += b; else if (t >= y0) yd[a] += b
+          if (t > now - 604800) wk[a] += b }
+        END { for (i = 1; i <= n; i++) { a = o[i]; printf "%s %.0f %.0f %.0f %.0f %.0f\n", a, h1[a], h12[a], td[a], yd[a], wk[a] }
+              printf "#since %s\n", first }'
+}
+
+# tc_report_table KIND - the usage report (menu and CLI); fails if there
+# are no accounts.
+tc_report_table() {
+    local since out
+    out=$(tc_windows "$1" | awk -v Y="$C_YLW" -v W="$C_WHT" -v R="$C_RST" -v sep="$(ui_sep)" '
+        function f(b,   i, fmt) { if (b <= 0) return "-"
+            i = 1; while (b >= 1024 && i < 5) { b /= 1024; i++ }
+            if (i == 1) return sprintf("%dB", b)
+            fmt = "%.0f%s"; if (b < 100) fmt = "%.1f%s"; if (b < 10) fmt = "%.2f%s"
+            return sprintf(fmt, b, substr("BKMGT", i, 1)) }
+        BEGIN { printf " %s%-4s %-12s %7s %7s %7s %9s %7s%s\n%s\n", Y, "No.", "USER", "1HR", "12HR", "TODAY", "YESTERDAY", "WEEKLY", R, sep }
+        $1 == "#since" { print "#since " $2; next }
+        { n++; for (i = 2; i <= 6; i++) t[i] += $i
+          printf " %3d) %s%-12s%s %7s %7s %7s %9s %7s\n", n, W, substr($1, 1, 12), R, f($2), f($3), f($4), f($5), f($6) }
+        END { if (!n) exit 1
+              printf "%s\n %s%-17s%s %7s %7s %7s %9s %7s\n", sep, W, "TOTAL", R, f(t[2]), f(t[3]), f(t[4]), f(t[5]), f(t[6]) }') \
+        || { ui_center "THERE ARE NO USERS YET" "$C_YLW"; return 1; }
+    since=$(sed -n 's/^#since //p' <<< "$out")
+    grep -v '^#since' <<< "$out"
+    printf ' %s\n' "${C_DIM}Upload + download; K/M/G = KB/MB/GB. WEEKLY = the last 7 days."
+    if [[ -z $since ]]; then
+        printf ' %s\n' "Nothing recorded yet: the guard records every minute.${C_RST}"
+    elif (( since > $(now_epoch) - 604800 )); then
+        printf ' %s\n' "Recorded since $(fmt_date "$since").${C_RST}"
+    else
+        printf ' %s\n' "Days follow the $( [[ ${LOCAL_TIME:-1} == 1 ]] && echo "server clock" || echo "UTC clock").${C_RST}"
+    fi
+    [[ ${TRAFFIC_ON:-1} == 1 ]] || warn "Traffic counting is off: nothing new is recorded."
+    return 0
+}
+
 # ------------------------------------------------------------------- menu ---
+m_tc_report() {
+    clear 2>/dev/null; ui_title "DATA USAGE REPORT ($(tc_kind_name "$1"))"
+    tc_report_table "$1"
+}
+
 tc_table() {   # tc_table KIND
     local kind=$1 n=0 name used quota speed flag since st pct
-    printf ' %s%-4s %-18s %10s %10s %5s %9s %s%s\n' "$C_YLW" "No." "User" "Used" "Quota" "Use%" "Speed" "" "$C_RST"
+    printf ' %s%-4s %-18s %10s %10s %5s %9s %s%s\n' "$C_YLW" "No." "User" "Used" "Quota" "Use%" "KB/s" "" "$C_RST"
     ui_sep
     while read -r name used quota speed flag since; do
         n=$((n + 1))
@@ -534,11 +670,11 @@ tc_table() {   # tc_table KIND
         [[ $flag == Q ]] && st=" ${C_RED}QUOTA${C_RST}"
         printf ' %3s) %s%-18s%s %10s %10s %5s %9s%s\n' "$n" "$C_WHT" "${name:0:18}" "$C_RST" "$(fmt_bytes "$used")" \
             "$( (( quota > 0 )) && fmt_bytes "$quota" || echo '-')" "$pct" \
-            "$( (( speed > 0 )) && fmt_speed "$speed" | sed 's/ Mbit\/s/M/' || echo '-')" "$st"
+            "$( (( speed > 0 )) && echo "$speed" || echo '-')" "$st"
     done < <(tc_report "$kind")
     (( n )) || { ui_center "THERE ARE NO USERS YET" "$C_YLW"; return 1; }
     ui_sep
-    printf ' %s\n' "${C_DIM}Speed in Mbit/s. Counts are updated every minute.${C_RST}"
+    printf ' %s\n' "${C_DIM}Speed limit in KB/s, each direction. Counts are updated every minute.${C_RST}"
 }
 
 tc_pick() {   # tc_pick KIND VAR
@@ -551,7 +687,7 @@ tc_info_xray() { tc_info xray; }
 tc_info() {
     local kind=$1 q s
     q=$(gb_to_bytes "${DEFAULT_QUOTA_GB:-0}" 2>/dev/null || echo 0)
-    s=$(mbps_to_kbps "${DEFAULT_SPEED_MBPS:-0}" 2>/dev/null || echo 0)
+    s=$(default_speed)
     ui_kv "Counting:" "$(st_onoff "${TRAFFIC_ON:-1}") (updated every minute by the guard)"
     ui_kv "New users:" "quota $( (( q > 0 )) && fmt_bytes "$q" || echo unlimited), speed $(fmt_speed "$s")"
     ui_kv "On renewal:" "$( [[ ${RESET_ON_RENEW:-1} == 1 ]] && echo "the count starts again" || echo "the count is kept")"
@@ -580,7 +716,7 @@ m_tc_speed() {
     tc_table "$kind" || return 0
     ui_line
     tc_pick "$kind" u || return 0
-    ask m "SPEED LIMIT IN MBIT/S (0 = unlimited)" "$(awk -v k="$(tc_get "$kind" "$u" 5)" 'BEGIN { s = sprintf("%.3f", k / 1000); sub(/\.?0+$/, "", s); print s }')" || return
+    ask m "SPEED LIMIT IN KB/S (0 = unlimited)" "$(tc_get "$kind" "$u" 5)" || return
     tc_set_speed "$kind" "$u" "$m" && ok "Speed of $u: $(fmt_speed "$(tc_get "$kind" "$u" 5)") in each direction."
 }
 m_tc_reset() {
@@ -606,9 +742,9 @@ m_tc_defquota() {
 }
 m_tc_defspeed() {
     local v k
-    ask v "Speed for new users in Mbit/s (0 = unlimited)" "${DEFAULT_SPEED_MBPS:-0}" || return
-    k=$(mbps_to_kbps "$v") && (( k == 0 || k >= 64 )) || { err "Enter 0 or a speed from 0.064 Mbit/s."; return 1; }
-    set_config DEFAULT_SPEED_MBPS "$v" && ok "Saved. Existing users keep their speed limit."
+    ask v "Speed for new users in KB/s (0 = unlimited)" "$(default_speed)" || return
+    k=$(speed_value "$v") || { err "Enter 0 or a speed of $SPEED_MIN-$SPEED_MAX KB/s."; return 1; }
+    set_config DEFAULT_SPEED_KBPS "$k" && ok "Saved. Existing users keep their speed limit."
 }
 m_tc_renew() { set_config RESET_ON_RENEW "$( [[ ${RESET_ON_RENEW:-1} == 1 ]] && echo 0 || echo 1 )"; }
 m_tc_notes() {
@@ -616,7 +752,8 @@ m_tc_notes() {
     info "When a user reaches the quota, SSH accounts are locked and their"
     info "sessions closed; Xray users are left out of the configuration."
     info "Reset the count (or renew, if 'new count on renewal' is on) to let them in again."
-    info "A speed limit applies to upload and download separately."
+    info "A speed limit is in KB/s (as phone speed meters show; 1 MB/s = 1024"
+    info "KB/s) and applies to upload and download separately."
     info "Hysteria2 and OpenVPN logins with panel accounts are not counted yet;"
     info "a locked account cannot log in there either."
 }
@@ -632,7 +769,7 @@ tc_menu() {   # tc_menu ssh|xray
         - \
         "TRAFFIC COUNTING $(st_onoff "${TRAFFIC_ON:-1}")|!m_tc_toggle" \
         "QUOTA FOR NEW USERS: $( [[ ${DEFAULT_QUOTA_GB:-0} =~ ^0*(\.0*)?$ ]] && echo unlimited || echo "${DEFAULT_QUOTA_GB} GB")|m_tc_defquota" \
-        "SPEED FOR NEW USERS: $(fmt_speed "$(mbps_to_kbps "${DEFAULT_SPEED_MBPS:-0}" 2>/dev/null || echo 0)")|m_tc_defspeed" \
+        "SPEED FOR NEW USERS: $(fmt_speed "$(default_speed)")|m_tc_defspeed" \
         "NEW COUNT ON RENEWAL $(st_onoff "${RESET_ON_RENEW:-1}")|!m_tc_renew" \
         "@Notes|m_tc_notes"
     do :; done

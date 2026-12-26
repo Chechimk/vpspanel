@@ -4,7 +4,14 @@ VPSPanel's Xray manager (`modules/xray.sh`) only offers combinations that
 Xray-core accepts and that actually carry traffic. The rules below come from
 the official documentation (<https://xtls.github.io/en/config/transport.html>,
 the inbound/outbound pages and `Xray-docs-next`) and were checked against
-**Xray-core v26.11.9** with `xray run -test` and real client traffic.
+**Xray-core v26.11.9 and v26.12.22** with `xray run -test` and real client
+traffic.
+
+Client JSON uses the flat outbound settings (`address`, `port`, `id` or
+`password` directly in `settings`). Xray-core v25.9.11 and later read them;
+v26.12.22 removed the older nested `vnext`/`servers` form, so client JSON
+from VPSPanel 0.5.0 and earlier does not start in v26.12.22 or later. Share
+links are not affected.
 
 The table lives in code as associative arrays at the top of
 `modules/xray.sh` (`XR_PROTO_METHODS`, `XR_PROTO_SECURITY`,
@@ -129,7 +136,7 @@ start with every answer kept) or **Cancel**.
 | MASQUE, HTTP proxy, mKCP with obfuscation | client JSON only (no standard link can express them) |
 | Tunnel | no client |
 
-## Verified (Ubuntu 22.04 and 24.04, Xray-core v26.11.9)
+## Verified (Ubuntu 22.04 and 24.04, Xray-core v26.11.9 and v26.12.22)
 
 Each configuration below was created through the panel and carried real
 HTTPS traffic through the official Xray-core client built from the panel's

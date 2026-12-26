@@ -146,6 +146,8 @@ fi
 # The Dropbear and WebSocket units point at panel files: refresh them on update.
 if [[ $MODE == update ]]; then
     systemctl try-restart vpspanel-dropbear 'vpspanel-wsproxy@*' > /dev/null 2>&1 || true
+    # Convert saved data (speed limits in KB/s since 0.6.0) before the menu shows it.
+    "$DEST/bin/vpspanel" traffic-apply > /dev/null 2>&1 || true
 fi
 
 version=$(awk -F'"' '/^VPSP_VERSION=/ {print $2}' "$DEST/lib/common.sh")

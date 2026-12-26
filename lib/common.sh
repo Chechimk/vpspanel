@@ -2,7 +2,7 @@
 # vpspanel - shared helpers: paths, config, UI, logging, validation.
 # This file is sourced by the panel commands; it is never executed directly.
 
-VPSP_VERSION="0.5.0"
+VPSP_VERSION="0.6.0"
 
 # All paths can be overridden from the environment (used by the test suite).
 VPSP_HOME="${VPSP_HOME:-/opt/vpspanel}"
@@ -42,10 +42,11 @@ LOCAL_TIME=1             # show dates in the server time zone (0 = UTC)
 AUTO_BACKUP=0            # daily automatic account backup
 TRAFFIC_ON=1             # count data used per account (iptables / Xray stats)
 DEFAULT_QUOTA_GB=0       # data quota for new accounts in GB (0 = unlimited)
-DEFAULT_SPEED_MBPS=0     # speed limit for new accounts in Mbit/s (0 = unlimited)
+DEFAULT_SPEED_KBPS=      # speed limit for new accounts in KB/s (0 = unlimited)
+DEFAULT_SPEED_MBPS=0     # the same in Mbit/s, as versions before 0.6.0 saved it
 RESET_ON_RENEW=1         # renewing an account starts its data count again
 
-readonly VPSP_CONF_KEYS="DEFAULT_LIMIT DEFAULT_DAYS AUTO_DELETE_DAYS BANNER_TEXT LIMIT_EXPIRED LIMIT_LOGINS PANEL_NAME DASH_COUNTERS DASH_SYSINFO DASH_DISKCPU DASH_RAM DASH_SWAP GEN_PASS_ON GEN_PASS SHOW_LIST_NEW SHOW_LIST_DEL SHOW_LIST_RENEW SHOW_LIST_EDIT SHOW_LIST_LOCK SELECT_BY_NAME SHOW_TEMP LOCAL_TIME AUTO_BACKUP TRAFFIC_ON DEFAULT_QUOTA_GB DEFAULT_SPEED_MBPS RESET_ON_RENEW"
+readonly VPSP_CONF_KEYS="DEFAULT_LIMIT DEFAULT_DAYS AUTO_DELETE_DAYS BANNER_TEXT LIMIT_EXPIRED LIMIT_LOGINS PANEL_NAME DASH_COUNTERS DASH_SYSINFO DASH_DISKCPU DASH_RAM DASH_SWAP GEN_PASS_ON GEN_PASS SHOW_LIST_NEW SHOW_LIST_DEL SHOW_LIST_RENEW SHOW_LIST_EDIT SHOW_LIST_LOCK SELECT_BY_NAME SHOW_TEMP LOCAL_TIME AUTO_BACKUP TRAFFIC_ON DEFAULT_QUOTA_GB DEFAULT_SPEED_KBPS DEFAULT_SPEED_MBPS RESET_ON_RENEW"
 
 # Parse panel.conf without executing it.
 load_config() {
@@ -286,12 +287,25 @@ gb_to_bytes() {
 }
 bytes_to_gb() { awk -v b="${1:-0}" 'BEGIN { s = sprintf("%.3f", b / 1073741824); sub(/\.?0+$/, "", s); print s }'; }
 
-# mbps_to_kbps "2.5" - 2500; fails unless 0-100000 Mbit/s.
-mbps_to_kbps() {
-    [[ $1 =~ ^[0-9]{1,6}(\.[0-9]{1,3})?$ ]] || return 1
-    awk -v m="$1" 'BEGIN { if (m > 100000) exit 1; printf "%d\n", m * 1000 }'
+# Speed limits are in KB/s (1 KB = 1024 bytes, as fmt_bytes and the kernel's
+# hashlimit count), the unit phone speed meters show. 0 = unlimited.
+SPEED_MIN=8 SPEED_MAX=1000000
+# speed_value "512" - the number, or fail unless 0 or SPEED_MIN-SPEED_MAX.
+speed_value() {
+    [[ $1 =~ ^[0-9]{1,7}$ ]] || return 1
+    local k=$((10#$1))
+    (( k == 0 || (k >= SPEED_MIN && k <= SPEED_MAX) )) || return 1
+    echo "$k"
 }
-fmt_speed() { if (( ${1:-0} == 0 )); then printf 'unlimited'; else awk -v k="$1" 'BEGIN { s = sprintf("%.3f", k / 1000); sub(/\.?0+$/, "", s); printf "%s Mbit/s", s }'; fi; }
+# kbit_to_kbs 2000 - a speed saved in kbit/s (before 0.6.0) in KB/s, the
+# same rate the kernel was given for it.
+kbit_to_kbs() { awk -v k="${1:-0}" 'BEGIN { s = int(k * 125 / 1024); if (k > 0 && s < 1) s = 1; print s }'; }
+# Speed limit for new accounts (KB/s), also from the old Mbit/s setting.
+default_speed() {
+    if [[ -n ${DEFAULT_SPEED_KBPS:-} ]]; then speed_value "$DEFAULT_SPEED_KBPS" || echo 0
+    else kbit_to_kbs "$(awk -v m="${DEFAULT_SPEED_MBPS:-0}" 'BEGIN { printf "%d", m * 1000 }')"; fi
+}
+fmt_speed() { if (( ${1:-0} == 0 )); then printf 'unlimited'; else printf '%s KB/s' "$1"; fi; }
 
 # Date given to `chage -E`: the day after expiry, so the OS never locks an
 # account earlier than the panel does. The guard service enforces the exact time.

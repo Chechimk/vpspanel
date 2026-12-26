@@ -9,15 +9,17 @@
 #                       REALITY public key, flow...) and, while the inbound is
 #                       disabled, the server inbound object itself
 #   $XRAY_USERS         "name:uuid:expire_epoch:created_epoch"
+#   $XRAY_LOCKED        names of the users an admin locked, one per line
 # Every unexpired user is a client of every enabled inbound; the client
 # entries are always rebuilt from users.db (xray_rebuild), so each protocol
 # gets the right credential shape. The UUID is the password for protocols
-# that use passwords. Users over their data quota are left out, and the
+# that use passwords. Locked users and users over their data quota are left
+# out, and the
 # statistics API and speed-limit outbounds are added (modules/traffic.sh).
 #
 # What can be combined comes from the compatibility table below, built from
 # the official documentation (xtls.github.io/en/config/transport.html) and
-# checked against Xray-core v26.11 with `xray run -test`. Only that table
+# checked against Xray-core v26.11 and v26.12 with `xray run -test`. Only that table
 # decides what the wizard offers.
 
 XRAY_BIN=/usr/local/bin/xray
@@ -25,6 +27,7 @@ XRAY_SHARE=/usr/local/share/xray
 XRAY_DIR="$VPSP_ETC/xray"
 XRAY_CONF="$XRAY_DIR/config.json"
 XRAY_USERS="$XRAY_DIR/users.db"
+XRAY_LOCKED="$XRAY_DIR/locked"
 XRAY_META="$XRAY_DIR/inbounds"
 XRAY_HOSTS="$XRAY_DIR/hosts"          # v0.3.0 and earlier: "tag host" (migrated)
 XRAY_LOGDIR=/var/log/vpspanel-xray
@@ -294,6 +297,12 @@ xray_migrate() {
 
 # ===================================================== users -> clients ===
 xray_user_get() { awk -F: -v u="$1" '$1 == u { print; f = 1 } END { exit !f }' "$XRAY_USERS" 2>/dev/null; }
+xray_user_locked() { grep -qxF -- "$1" "$XRAY_LOCKED" 2>/dev/null; }
+# _xr_drop_line FILE AWK-FIELD-SEP NAME - remove NAME's line from FILE.
+_xr_drop_line() {
+    [[ -f $1 ]] || return 0
+    awk -F"$2" -v u="$3" '$1 != u' "$1" > "$1.tmp" && chmod 600 "$1.tmp" && mv -f "$1.tmp" "$1"
+}
 
 # Shadowsocks 2022: base64 key of the right length for the cipher.
 xr_ss_keylen() { case $1 in 2022-blake3-aes-128-gcm) echo 16 ;; *) echo 32 ;; esac; }
@@ -307,9 +316,9 @@ xr_password() {   # xr_password TAG UUID
 
 # Client entries for one inbound, as a JSON array (or object for socks/http).
 xr_clients_for() {   # xr_clients_for TAG
-    local tag=$1 proto flow ssm now name id exp created blocked=' '
+    local tag=$1 proto flow ssm now name id exp created blocked
     proto=$(xr_meta "$tag" protocol); flow=$(xr_meta "$tag" flow); ssm=$(xr_meta "$tag" ssm); now=$(now_epoch)
-    declare -F tc_blocked_names > /dev/null && blocked=" $(tc_blocked_names xray | tr '\n' ' ') "
+    blocked=" $( { declare -F tc_blocked_names > /dev/null && tc_blocked_names xray; cat "$XRAY_LOCKED" 2>/dev/null; } | tr '\n' ' ') "
     while IFS=: read -r name id exp created; do
         [[ -n $name && $exp -gt $now ]] || continue
         [[ $blocked == *" $name "* ]] && continue
@@ -534,7 +543,7 @@ _xray_user_add() {
     echo "$name:$id:$exp:$(now_epoch)" >> "$XRAY_USERS"
     if declare -F tc_new_account > /dev/null; then tc_new_account xray "$name"; fi
     if ! xray_apply_users; then
-        sed -i "/^$name:/d" "$XRAY_USERS"
+        _xr_drop_line "$XRAY_USERS" : "$name"
         if declare -F tc_forget > /dev/null; then tc_forget xray "$name"; fi
         return 1
     fi
@@ -545,8 +554,9 @@ _xray_user_add() {
 _xray_user_del() {
     local row
     row=$(xray_user_get "$1") || { err "No user named $1."; return 1; }
-    sed -i "/^$1:/d" "$XRAY_USERS"
+    _xr_drop_line "$XRAY_USERS" : "$1"
     if ! xray_apply_users; then echo "$row" >> "$XRAY_USERS"; return 1; fi
+    _xr_drop_line "$XRAY_LOCKED" ' ' "$1"
     if declare -F tc_forget > /dev/null; then tc_forget xray "$1"; fi
     log_event "xray user $1 deleted"
     ok "User $1 deleted."
@@ -565,6 +575,21 @@ _xray_user_renew() {
     rm -f "$XRAY_USERS.bak"
     log_event "xray user $name renewed until $(fmt_date "$exp")"
     ok "User $name renewed until $(fmt_date "$exp")."
+}
+
+# xray_user_lock NAME 1|0 - lock (left out of every inbound) or unlock.
+_xray_user_lock() {
+    local name=$1 on=$2
+    xray_user_get "$name" > /dev/null || { err "No user named $name."; return 1; }
+    if (( on )); then xray_user_locked "$name" && { warn "$name is already locked."; return 0; }
+    else xray_user_locked "$name" || { warn "$name is not locked."; return 0; }; fi
+    if [[ -f $XRAY_LOCKED ]]; then cp -p "$XRAY_LOCKED" "$XRAY_LOCKED.bak"; else : > "$XRAY_LOCKED.bak"; fi
+    { grep -vxF -- "$name" "$XRAY_LOCKED.bak"; (( on )) && echo "$name"; } > "$XRAY_LOCKED"
+    chmod 600 "$XRAY_LOCKED"
+    if ! xray_apply_users; then mv -f "$XRAY_LOCKED.bak" "$XRAY_LOCKED"; return 1; fi
+    rm -f "$XRAY_LOCKED.bak"
+    if (( on )); then log_event "xray user $name locked"; ok "Locked '$name'."
+    else log_event "xray user $name unlocked"; ok "Unlocked '$name'."; fi
 }
 
 # Every minute (guard): read the traffic counters, then remove expired users
@@ -663,13 +688,15 @@ xray_client_json() {
     ({raw: "tcp", websocket: "ws", mkcp: "kcp"}[$c.method] // $c.method) as $net |
     ($c.port | tonumber? // $c.port) as $port |
     ({
-        vless: {vnext: [{address: $c.address, port: $port, users: [{id: $id, encryption: $c.encc}
-                                                                     + (if $c.flow != "" then {flow: $c.cflow} else {} end)]}]},
-        vmess: {vnext: [{address: $c.address, port: $port, users: [{id: $id, security: "auto"}]}]},
-        trojan: {servers: [{address: $c.address, port: $port, password: $id}]},
-        shadowsocks: {servers: [{address: $c.address, port: $port, method: $c.ssm, password: $pw}]},
-        socks: {servers: [{address: $c.address, port: $port, users: [{user: $name, pass: $id}]}]},
-        http: {servers: [{address: $c.address, port: $port, users: [{user: $name, pass: $id}]}]},
+        # Flat client settings: Xray-core v25.9.11 and later read them, and
+        # v26.12.22 removed the nested "vnext"/"servers" form.
+        vless: ({address: $c.address, port: $port, id: $id, encryption: $c.encc}
+                + (if $c.flow != "" then {flow: $c.cflow} else {} end)),
+        vmess: {address: $c.address, port: $port, id: $id, security: "auto"},
+        trojan: {address: $c.address, port: $port, password: $id},
+        shadowsocks: {address: $c.address, port: $port, method: $c.ssm, password: $pw},
+        socks: {address: $c.address, port: $port, user: $name, pass: $id},
+        http: {address: $c.address, port: $port, user: $name, pass: $id},
         hysteria: {version: 2, address: $c.address, port: $port},
         masque: {address: $c.address, port: $port, remoteDNS: ["8.8.8.8", "1.1.1.1"]}
     }[$c.protocol]) as $settings |
@@ -1217,7 +1244,8 @@ xray_user_table() {
         n=$((n + 1))
         printf ' %3s- %sNAME:%s %-20s %sEXP:%s %-11s %sREMAIN:%s %s\n' "$n" "$C_GRN" "$C_WHT" "$name" "$C_GRN" "$C_WHT" \
             "$(date -d "@$exp" +%b%d/%y)" "$C_GRN" "$C_WHT" "$(days_left "$exp")"
-        printf '      %sUUID:%s %s %s\n' "$C_GRN" "$C_RST" "$id" "$( (( exp > now )) && echo "${C_GRN}ACTIVE${C_RST}" || echo "${C_RED}EXPIRED${C_RST}")"
+        printf '      %sUUID:%s %s %s\n' "$C_GRN" "$C_RST" "$id" "$(if xray_user_locked "$name"; then echo "${C_RED}LOCKED${C_RST}"
+            elif (( exp > now )); then echo "${C_GRN}ACTIVE${C_RST}"; else echo "${C_RED}EXPIRED${C_RST}"; fi)"
         if declare -F tc_usage_text > /dev/null; then
             printf '      %sDATA:%s %s%s\n' "$C_GRN" "$C_RST" "$(tc_usage_text xray "$name")" "$(tc_flagged xray "$name" && echo " ${C_RED}QUOTA USED${C_RST}")"
         fi
@@ -1250,6 +1278,13 @@ m_xu_new() {
 }
 m_xu_del()   { local n; clear 2>/dev/null; ui_title "REMOVE V2RAY/XRAY USER"; m_xu_pick n && confirm "Delete $n?" && xray_user_del "$n"; }
 m_xu_renew() { local n d; clear 2>/dev/null; ui_title "RENEW V2RAY/XRAY USER"; m_xu_pick n && ask d "EXPIRES IN (days from today)" "$DEFAULT_DAYS" && xray_user_renew "$n" "$d"; }
+m_xu_lock() {
+    local n
+    clear 2>/dev/null; ui_title "LOCK/UNLOCK V2RAY/XRAY USER"
+    m_xu_pick n || return
+    if xray_user_locked "$n"; then xray_user_unlock "$n" && ui_center "USER UNLOCKED SUCCESSFULLY!" "$C_GRN"
+    else xray_user_lock "$n" && ui_center "USER LOCKED SUCCESSFULLY!" "$C_GRN"; fi
+}
 m_xu_info()  {
     local n row t
     clear 2>/dev/null; ui_title "V2RAY/XRAY USER INFORMATION"
@@ -1258,6 +1293,7 @@ m_xu_info()  {
     ui_line
     ui_kv "User:" "$n"
     ui_kv "UUID/password:" "$(cut -d: -f2 <<< "$row")"
+    xray_user_locked "$n" && ui_kv "Status:" "${C_RED}LOCKED${C_RST} (left out of every inbound)"
     ui_kv "Expires:" "$(fmt_date "$(cut -d: -f3 <<< "$row")") ($(days_left "$(cut -d: -f3 <<< "$row")") day(s) left)"
     if declare -F tc_usage_text > /dev/null; then
         ui_kv "Data used:" "$(tc_usage_text xray "$n")"
@@ -1283,7 +1319,10 @@ xray_users_menu() {
         "USER INFORMATION (LINKS, QR, JSON)|m_xu_info" \
         - \
         "DATA USED, QUOTAS AND SPEED|>tc_menu xray" \
-        "RESET A USER'S DATA COUNT|m_tc_reset xray"
+        "RESET A USER'S DATA COUNT|m_tc_reset xray" \
+        - \
+        "LOCK/UNLOCK USER|m_xu_lock" \
+        "DATA USAGE REPORT (1HR, 12HR, TODAY, WEEK)|m_tc_report xray"
     do :; done
 }
 
@@ -1307,4 +1346,6 @@ xray_enable_inbound()  { xr_locked _xray_enable_inbound "$@"; }
 xray_user_add()        { xr_locked _xray_user_add "$@"; }
 xray_user_del()        { xr_locked _xray_user_del "$@"; }
 xray_user_renew()      { xr_locked _xray_user_renew "$@"; }
+xray_user_lock()       { xr_locked _xray_user_lock "$1" 1; }
+xray_user_unlock()     { xr_locked _xray_user_lock "$1" 0; }
 xray_enforce()         { xray_installed || return 0; xr_locked _xray_enforce "$@"; }

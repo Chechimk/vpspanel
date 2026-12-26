@@ -43,7 +43,7 @@ HELP = """<b>VPSPanel bot</b> on <code>{host}</code>
 <b>Traffic control</b>
 /traffic [USER] - data used, quota, speed
 /quota USER GB - data quota (0 = unlimited)
-/speed USER MBPS - speed limit (0 = unlimited)
+/speed USER KBS - speed limit in KB/s, e.g. 512 (0 = unlimited)
 /reset USER - start the data count again
 
 <b>SSH key login</b> (optional, the password keeps working)
@@ -324,7 +324,7 @@ class Bot:
         "/info": ("info", 1, "/info USER"),
         "/details": ("summary", 1, "/details USER"),
         "/quota": ("quota", 2, "/quota USER GB"),
-        "/speed": ("speed", 2, "/speed USER MBPS"),
+        "/speed": ("speed", 2, "/speed USER KBS"),
         "/reset": ("reset-traffic", 1, "/reset USER"),
         "/delkey": ("key-del", 1, "/delkey USER"),
     }

@@ -89,7 +89,7 @@ xray_tests() {
     done
     check "second user works too (REALITY, SS2022, Hysteria2)" bash -c 'xt_traffic x-vless-raw-reality-vision t_ray2 && xt_traffic x-ss-2022-aes256 t_ray2 && xt_traffic x-hysteria-obfs t_ray2'
     check "tunnel (dokodemo-door) forwards to local SSH" bash -c "xt_add x-tunnel proto=tunnel port=8536 ttarget=127.0.0.1 tport=22 tnet=tcp > /dev/null && sleep 2 && timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8536; head -c 7 <&3' | grep -q SSH-2.0"
-    check "unknown user refused"                bash -c ". /dev/stdin <<< \"\$LIB\"; xray_client_json t_ray x-vless-ws-none | jq '.inbounds[0].port = 1089 | .outbounds[0].settings.vnext[0].users[0].id = \"00000000-0000-4000-8000-000000000000\"' > /root/xc.json; /usr/local/bin/xray run -c /root/xc.json > /dev/null 2>&1 & p=\$!; sleep 3; ! socks_get 1089; r=\$?; kill \$p; wait \$p 2> /dev/null; exit \$r"
+    check "unknown user refused"                bash -c ". /dev/stdin <<< \"\$LIB\"; xray_client_json t_ray x-vless-ws-none | jq '.inbounds[0].port = 1089 | .outbounds[0].settings.id = \"00000000-0000-4000-8000-000000000000\"' > /root/xc.json; /usr/local/bin/xray run -c /root/xc.json > /dev/null 2>&1 & p=\$!; sleep 3; ! socks_get 1089; r=\$?; kill \$p; wait \$p 2> /dev/null; exit \$r"
 
     section "Xray: invalid combinations are refused"
     check "WebSocket + REALITY"            xt_refuse tag=n1 proto=vless method=websocket security=reality port=9101 target=www.microsoft.com:443
